@@ -6,6 +6,7 @@ interface ImportMetaEnv {
   readonly VITE_FEATURE_DEMO_MODE: string;
   readonly VITE_FEATURE_BETA_LANGUAGES: string;
   readonly VITE_FEATURE_NOTIFICATIONS: string;
+  readonly VITE_NIMI_MODE?: string;
 }
 
 interface ImportMeta {

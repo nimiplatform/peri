@@ -1,0 +1,56 @@
+schema_version: 2
+app_id: io.github.nimiplatform.peri
+profile: standalone
+manifest_role: submitted-input
+carriers:
+  - managed-web
+  - web
+locales:
+  en:
+    display_name: Peri
+    summary: Privacy-first local menstrual cycle tracker with phase insights, multi-language calendar, on-device Nimi AI wellness reflections, and Nimi PC private health backup.
+  zh:
+    display_name: Peri 经期记录
+    summary: 隐私优先的本地经期与周期追踪应用，支持多语言日历预测、仅限本机的 Nimi AI 私密健康洞察与就医提问准备，以及 Nimi PC 私密备份。
+surface_tone: auto
+access_mode: guest-preview
+public_slug: peri
+routing_mode: spa
+app_access:
+  - runtime.consume
+ai_slots:
+  - slot_id: wellness
+    capability_contract: text.generate
+    label: Private Wellness Reflection
+    description: On-device cycle regularity summaries, phase-aware self-care reflections, and doctor visit question prep (non-diagnostic).
+    required: true
+    local_only: true
+    allowed_routes:
+      - local
+remote_access:
+  mode: direct
+storage_policy:
+  kind: nimi-mediated-default
+build:
+  output_dir: dist/renderer
+  build_command: pnpm run build
+  test_command: pnpm run test:app
+  targets:
+    desktop-universal:
+      payload_path: dist/renderer
+      runtime_entry: payload/index.html
+      build_command: pnpm run build
+    web:
+      payload_path: dist-web
+      runtime_entry: payload/index.html
+      build_command: pnpm run build:web
+local_development:
+  electron:
+    renderer_origin: http://127.0.0.1:4411
+  web:
+    command: pnpm run dev:web
+    local_port: 4411
+metadata:
+  icon: assets/icon.png
+  homepage_url: https://github.com/nimiplatform/peri
+  support_url: https://github.com/nimiplatform/peri/issues

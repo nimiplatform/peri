@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useState } from "react";
+import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { Redirect, Route } from "react-router-dom";
 import {
   IonApp,
@@ -13,11 +13,12 @@ import {
   IonMenuButton,
   IonIcon,
 } from "@ionic/react";
-import { IonReactRouter } from "@ionic/react-router";
+import { IonReactHashRouter } from "@ionic/react-router";
 import { menuOutline } from "ionicons/icons";
 import { useTranslation } from "react-i18next";
 import TabHome from "./pages/TabHome";
 import TabDetails from "./pages/TabDetails";
+import TabWellness from "./pages/TabWellness";
 import "./App.css";
 
 /* Core CSS required for Ionic components to work properly */
@@ -54,6 +55,11 @@ import {
   removePendingNotifications,
   createNotifications,
 } from "./utils/notifications";
+import { changeTranslation, getCurrentTranslation } from "./utils/translation";
+import { changeDateTimeLocale } from "./utils/datetime";
+import { nimiPeriSync } from "./nimi/storage-sync";
+import { useStartNimiSync } from "./nimi/useNimiSync";
+import { NimiGuestImportDialog } from "./nimi/NimiGuestImportDialog";
 
 setupIonicReact();
 
@@ -91,6 +97,19 @@ const App = (props: AppProps) => {
   const [maxNumberOfDisplayedCycles, setMaxNumberOfDisplayedCycles] =
     useState(6);
 
+  const latestStateRef = useRef({
+    cycles,
+    maxNumberOfDisplayedCycles,
+    theme,
+  });
+  latestStateRef.current = {
+    cycles,
+    maxNumberOfDisplayedCycles,
+    theme,
+  };
+
+  useStartNimiSync();
+
   const changeLanguage = useCallback(
     (lng: string) => {
       i18n.changeLanguage(lng).catch((err) => console.error(err));
@@ -107,6 +126,7 @@ const App = (props: AppProps) => {
         );
         setCycles(slicedCycles);
         await storage.set.cycles(slicedCycles);
+        nimiPeriSync.notifyLocalCyclesChanged();
 
         if (configuration.features.notifications && notificationEnabled) {
           await updateNotifications(newCycles, maxNumberOfDisplayedCycles);
@@ -179,6 +199,7 @@ const App = (props: AppProps) => {
       try {
         setMaxNumberOfDisplayedCycles(newValue);
         await storage.set.maxNumberOfDisplayedCycles(newValue);
+        nimiPeriSync.notifyLocalCyclesChanged();
         console.log(`maxDisplayedCycles has been switched to ${newValue}`);
       } catch (err) {
         console.error(err);
@@ -186,6 +207,51 @@ const App = (props: AppProps) => {
     },
     [],
   );
+
+  useEffect(() => {
+    nimiPeriSync.bindAppBridge({
+      getState: () => ({
+        cycles: latestStateRef.current.cycles,
+        maxNumberOfDisplayedCycles:
+          latestStateRef.current.maxNumberOfDisplayedCycles,
+        theme: latestStateRef.current.theme,
+        language: getCurrentTranslation(),
+      }),
+      applyState: async (data, options) => {
+        const nextMax =
+          data.maxNumberOfDisplayedCycles > 0
+            ? data.maxNumberOfDisplayedCycles
+            : latestStateRef.current.maxNumberOfDisplayedCycles;
+        const sliced = data.cycles.slice(0, getMaxStoredCountOfCycles(nextMax));
+
+        setCycles(sliced);
+        setMaxNumberOfDisplayedCycles(nextMax);
+
+        if (sliced.length === 0 && options?.clearCyclesKeyWhenEmpty) {
+          await storage.remove.cycles().catch((err) => console.error(err));
+        } else {
+          await storage.set.cycles(sliced).catch((err) => console.error(err));
+        }
+        await storage.set
+          .maxNumberOfDisplayedCycles(nextMax)
+          .catch((err) => console.error(err));
+
+        if (data.theme && data.theme !== latestStateRef.current.theme) {
+          updateTheme(data.theme);
+        }
+        if (data.language && data.language !== getCurrentTranslation()) {
+          changeDateTimeLocale(data.language);
+          await changeTranslation(data.language);
+          await storage.set
+            .language(data.language)
+            .catch((err) => console.error(err));
+        }
+      },
+    });
+    return () => {
+      nimiPeriSync.bindAppBridge(null);
+    };
+  }, [updateTheme]);
 
   useEffect(() => {
     if (!configuration.features.useCustomVersionUpdate) {
@@ -226,7 +292,9 @@ const App = (props: AppProps) => {
       .then(setTheme)
       .catch((err) => {
         console.error(`Can't get theme ${(err as Error).message}`);
-        storage.set.theme(theme).catch((err) => console.error(err));
+        storage.set
+          .theme(latestStateRef.current.theme)
+          .catch((err) => console.error(err));
       });
 
     storage.get
@@ -253,10 +321,12 @@ const App = (props: AppProps) => {
       .catch((err) => {
         console.error(`Can't get maxDisplayedCycles ${(err as Error).message}`);
         storage.set
-          .maxNumberOfDisplayedCycles(maxNumberOfDisplayedCycles)
+          .maxNumberOfDisplayedCycles(
+            latestStateRef.current.maxNumberOfDisplayedCycles,
+          )
           .catch((err) => console.error(err));
       });
-  }, [changeLanguage, theme, maxNumberOfDisplayedCycles]);
+  }, [changeLanguage]);
 
   useEffect(() => {
     if (!configuration.features.notifications || !notificationEnabled) {
@@ -311,7 +381,7 @@ const App = (props: AppProps) => {
         >
           <IonApp>
             <Menu contentId="main-content" />
-            <IonReactRouter>
+            <IonReactHashRouter>
               <IonHeader
                 class="ion-no-border"
                 style={{
@@ -345,6 +415,13 @@ const App = (props: AppProps) => {
                       path="/peri-details/"
                     >
                       <TabDetails />
+                    </Route>
+
+                    <Route
+                      exact
+                      path="/peri-wellness/"
+                    >
+                      <TabWellness />
                     </Route>
 
                     <Route
@@ -392,19 +469,37 @@ const App = (props: AppProps) => {
                       tab="details"
                       href="/peri-details/"
                       className={theme}
-                      style={{ marginLeft: "15px", marginRight: "20px" }}
+                      style={{ marginLeft: "10px" }}
                     >
                       <IonLabel>{t("Details")}</IonLabel>
+                    </IonTabButton>
+                    <IonTabButton
+                      tab="wellness"
+                      href="/peri-wellness/"
+                      className={theme}
+                      style={{ marginLeft: "10px", marginRight: "15px" }}
+                      data-testid="tab-btn-wellness"
+                    >
+                      <IonLabel>{t("Wellness")}</IonLabel>
                     </IonTabButton>
                   </IonTabBar>
                 </IonTabs>
               </IonContent>
-            </IonReactRouter>
+            </IonReactHashRouter>
           </IonApp>
+          <NimiGuestImportDialog />
+          <NimiShellMount />
         </SettingsContext.Provider>
       </ThemeContext.Provider>
     </CyclesContext.Provider>
   );
+};
+
+const NimiShellMount = () => {
+  const [shouldRender] = useState(
+    () => typeof document === "undefined" || !document.querySelector("nimi-shell"),
+  );
+  return shouldRender ? <nimi-shell /> : null;
 };
 
 export default App;

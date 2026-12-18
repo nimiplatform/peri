@@ -31,5 +31,10 @@ yarn-error.log*
 # my
 /android
 /dist
+/dist-web
+/.nimi/local
 /v3/node_modules
 /v3/dist
+
+**/.vite/
+

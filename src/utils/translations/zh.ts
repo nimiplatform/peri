@@ -35,6 +35,7 @@ const zh = {
 
   // Details Tab
   Details: "详细内容",
+  Wellness: "健康洞察",
   "Period length": "月经长度", // eg. Period length - 5 Days
   "Cycle length": "周期长度", // eg. Cycle length - 25 Days
   "You haven't marked any periods yet": "您还没登记任何月经",

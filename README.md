@@ -112,6 +112,17 @@ We welcome contributions to translate our application into different languages. 
 
 You can find a description of the logic and algorithms that are used in the application in [CALCULATION.md](https://github.com/IraSoro/peri/blob/master/info/CALCULATION.md).
 
+### Nimi Adaptation
+
+This fork adapts **Peri** for the Nimi App Ecosystem (`managed-web` Desktop and `web` Hosted Web carriers, `guest-preview` access mode):
+
+- **Upstream project:** [IraSoro/peri](https://github.com/IraSoro/peri) (MIT License; original logo files under `LOGO_LICENSE.txt` remain subject to upstream copyright; an original geometric icon is provided at `assets/icon.png` for Nimi storefront presentation)
+- **Upstream baseline commit:** `6e2bde5a730bbba89b8f45cd681fccd47cd12e6e`
+- **Nimi capabilities:**
+  - **Private Wellness Reflection (`wellness`, `local_only: true`):** On-device-only Cycle Trend Summary, Phase Self-Care Reflection, and Doctor Visit Prep powered by `scope.client.ai.text.streamTurn` with anonymized date-free defaults and explicit non-medical-advice notices.
+  - **Nimi PC Private Health Backup & Restore (`peri/v1/cycles.json`):** Explicit backup/restore through `scope.client.storage` with strict guest isolation and immediate purge of authenticated cycle history and reflections on sign-out or revocation.
+- See `NIMI_APP.md` / `NIMI_APP.zh.md` for user-facing product guidance.
+
 ### Thanks for noticing our project
 
 [![MadeWithReactJs.com shield](https://madewithreactjs.com/storage/repo-shields/5322-shield.svg)](https://madewithreactjs.com/p/peri/shield-link)

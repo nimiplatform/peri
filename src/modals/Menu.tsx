@@ -41,6 +41,7 @@ import {
   supportedLanguages,
 } from "../utils/translation";
 import { changeDateTimeLocale } from "../utils/datetime";
+import { NimiBackupSection } from "../nimi/NimiBackupSection";
 
 const LanguageSwitcher = () => {
   const { t } = useTranslation();
@@ -417,6 +418,7 @@ export const Menu = (props: MenuProps) => {
         </IonItem>
         <Importer />
         <Exporter />
+        <NimiBackupSection variant="menu" />
         {configuration.features.useCustomVersionUpdate && needUpdate && (
           <IonItem
             button

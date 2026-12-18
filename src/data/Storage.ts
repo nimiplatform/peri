@@ -183,6 +183,11 @@ export const storage = {
       return value;
     },
   },
+  remove: {
+    cycles: () => {
+      return Preferences.remove({ key: StorageKey.Cycles });
+    },
+  },
   old: {
     set: {
       cycles: createStorageSetterOld(StorageKey.Cycles),

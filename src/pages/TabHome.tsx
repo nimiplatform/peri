@@ -409,6 +409,12 @@ const TabHome = () => {
   const maxNumberOfDisplayedCycles =
     useContext(SettingsContext).maxNumberOfDisplayedCycles;
 
+  useEffect(() => {
+    if (cycles.length > 0 && isWelcomeModal) {
+      setIsWelcomeModal(false);
+    }
+  }, [cycles.length, isWelcomeModal]);
+
   return (
     <IonPage
       style={{ backgroundColor: `var(--ion-color-background-${theme})` }}

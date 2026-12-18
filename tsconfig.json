@@ -14,7 +14,7 @@
     "strict": true,
     "forceConsistentCasingInFileNames": true,
     "module": "ESNext",
-    "moduleResolution": "Node",
+    "moduleResolution": "Bundler",
     "resolveJsonModule": true,
     "isolatedModules": true,
     "noEmit": true,
@@ -24,12 +24,6 @@
     "src",
     "capacitor.config.ts",
     "vite.config.ts",
-    "vitest.config.ts",
-    "tsconfig.json",
-  ],
-  "references": [
-    {
-      "path": "./tsconfig.node.json"
-    }
-  ],
+    "vitest.config.ts"
+  ]
 }

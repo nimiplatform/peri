@@ -4,8 +4,6 @@
     <meta charset="utf-8" />
     <title>Peri - The Period Tracker App</title>
 
-    <base href="/" />
-
     <meta
       name="color-scheme"
       content="light dark"
@@ -35,13 +33,13 @@
 
     <link
       rel="manifest"
-      href="/manifest.json"
+      href="./manifest.json"
     />
 
     <link
       rel="shortcut icon"
       type="image/x-icon"
-      href="/assets/icon/favicon.ico"
+      href="./assets/icon/favicon.ico"
     />
 
     <!-- add to homescreen for ios -->
@@ -60,6 +58,7 @@
   </head>
 
   <body>
+    <nimi-shell app-id="io.github.nimiplatform.peri" access-mode="guest-preview" surface-tone="auto"></nimi-shell>
     <div id="root"></div>
     <script
       type="module"
