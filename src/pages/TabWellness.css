@@ -278,21 +278,6 @@
   color: var(--ion-color-text-dark);
 }
 
-.wellness-notice-box {
-  margin-top: 12px;
-  padding: 10px 12px;
-  border-radius: 12px;
-  font-size: 12.5px;
-  line-height: 1.45;
-  background: rgba(var(--ion-color-opposite-basic-rgb), 0.16);
-  color: var(--ion-color-text-basic);
-}
-
-.dark .wellness-notice-box {
-  background: rgba(var(--ion-color-opposite-dark-rgb), 0.18);
-  color: var(--ion-color-text-dark);
-}
-
 .wellness-error-box {
   margin-top: 12px;
   padding: 10px 12px;

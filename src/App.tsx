@@ -59,7 +59,6 @@ import { changeTranslation, getCurrentTranslation } from "./utils/translation";
 import { changeDateTimeLocale } from "./utils/datetime";
 import { nimiPeriSync } from "./nimi/storage-sync";
 import { useStartNimiSync } from "./nimi/useNimiSync";
-import { NimiGuestImportDialog } from "./nimi/NimiGuestImportDialog";
 
 setupIonicReact();
 
@@ -126,7 +125,6 @@ const App = (props: AppProps) => {
         );
         setCycles(slicedCycles);
         await storage.set.cycles(slicedCycles);
-        nimiPeriSync.notifyLocalCyclesChanged();
 
         if (configuration.features.notifications && notificationEnabled) {
           await updateNotifications(newCycles, maxNumberOfDisplayedCycles);
@@ -199,7 +197,6 @@ const App = (props: AppProps) => {
       try {
         setMaxNumberOfDisplayedCycles(newValue);
         await storage.set.maxNumberOfDisplayedCycles(newValue);
-        nimiPeriSync.notifyLocalCyclesChanged();
         console.log(`maxDisplayedCycles has been switched to ${newValue}`);
       } catch (err) {
         console.error(err);
@@ -217,7 +214,7 @@ const App = (props: AppProps) => {
         theme: latestStateRef.current.theme,
         language: getCurrentTranslation(),
       }),
-      applyState: async (data, options) => {
+      applyState: async (data) => {
         const nextMax =
           data.maxNumberOfDisplayedCycles > 0
             ? data.maxNumberOfDisplayedCycles
@@ -227,11 +224,7 @@ const App = (props: AppProps) => {
         setCycles(sliced);
         setMaxNumberOfDisplayedCycles(nextMax);
 
-        if (sliced.length === 0 && options?.clearCyclesKeyWhenEmpty) {
-          await storage.remove.cycles().catch((err) => console.error(err));
-        } else {
-          await storage.set.cycles(sliced).catch((err) => console.error(err));
-        }
+        await storage.set.cycles(sliced).catch((err) => console.error(err));
         await storage.set
           .maxNumberOfDisplayedCycles(nextMax)
           .catch((err) => console.error(err));
@@ -487,19 +480,10 @@ const App = (props: AppProps) => {
               </IonContent>
             </IonReactHashRouter>
           </IonApp>
-          <NimiGuestImportDialog />
-          <NimiShellMount />
         </SettingsContext.Provider>
       </ThemeContext.Provider>
     </CyclesContext.Provider>
   );
-};
-
-const NimiShellMount = () => {
-  const [shouldRender] = useState(
-    () => typeof document === "undefined" || !document.querySelector("nimi-shell"),
-  );
-  return shouldRender ? <nimi-shell /> : null;
 };
 
 export default App;

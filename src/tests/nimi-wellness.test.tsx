@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import type { NimiAppScope } from "@nimiplatform/app-shell";
@@ -83,15 +85,42 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
     cleanup();
     setRequireRuntimeOverride(null);
     abortAllNimiWellnessStreams();
+    nimiPeriSync.stop();
+    document.querySelectorAll("nimi-shell").forEach((el) => el.remove());
   });
 
-  it("passive startup mounts <nimi-shell> once and NEVER calls requireNimiRuntime automatically", () => {
+  it("passive startup mounts <nimi-shell> once as an empty sibling of #root in index.html, renders zero nag modals/status banners, and NEVER calls requireNimiRuntime automatically", () => {
+    const indexHtml = fs.readFileSync(
+      path.resolve(process.cwd(), "index.html"),
+      "utf-8",
+    );
+    const parsed = new DOMParser().parseFromString(indexHtml, "text/html");
+    const shells = parsed.body.querySelectorAll("nimi-shell");
+    const appRoot = parsed.body.querySelector("#root");
+    expect(shells.length).toBe(1);
+    expect(shells[0].children.length).toBe(0);
+    expect(shells[0].parentElement).toBe(parsed.body);
+    expect(appRoot?.parentElement).toBe(parsed.body);
+    expect(shells[0].contains(appRoot)).toBe(false);
+
+    // Mount <nimi-shell> as an empty sibling on document.body (mirroring index.html)
+    const siblingShell = document.createElement("nimi-shell");
+    document.body.prepend(siblingShell);
+
     const requireSpy = vi.fn();
     setRequireRuntimeOverride(requireSpy);
 
     const { container } = render(<App />);
 
-    expect(container.querySelectorAll("nimi-shell").length).toBe(1);
+    // App does not nest an extra <nimi-shell>, guest-import dialog, or Guest Preview banner.
+    expect(document.querySelectorAll("nimi-shell").length).toBe(1);
+    expect(siblingShell.children.length).toBe(0);
+    expect(container.querySelectorAll("nimi-shell").length).toBe(0);
+    expect(
+      container.querySelector('[data-component="nimi-guest-import-dialog"]'),
+    ).toBeNull();
+    expect(container.textContent ?? "").not.toMatch(/Guest Preview/i);
+    expect(container.textContent ?? "").not.toMatch(/Not connected to Nimi/i);
     expect(requireSpy).not.toHaveBeenCalled();
   });
 
@@ -132,7 +161,11 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
     expect(promptText).not.toMatch(/\b20\d{2}-\d{2}-\d{2}\b/);
   });
 
-  it("handles blocked local_only slot or disconnected runtime cleanly without error state", async () => {
+  it("returns quietly on connection-required for both Wellness AI and Nimi PC backup actions without error boxes or notices", async () => {
+    const siblingShell = document.createElement("nimi-shell");
+    document.body.prepend(siblingShell);
+    nimiPeriSync.start();
+
     const requireSpy = vi.fn().mockResolvedValue({
       ok: false,
       reason: "slot-blocked",
@@ -142,7 +175,7 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
     setRequireRuntimeOverride(requireSpy);
 
     const cycles = createSampleCycles();
-    const { getByTestId, queryByTestId } = render(
+    const { container, getByTestId, queryByTestId } = render(
       <CyclesContext.Provider value={{ cycles, updateCycles: vi.fn() }}>
         <ThemeContext.Provider value={{ theme: "basic", updateTheme: vi.fn() }}>
           <SettingsContext.Provider
@@ -159,12 +192,14 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
       </CyclesContext.Provider>,
     );
 
-    // Non-medical disclaimer, local_only badge, and model pill are always visible without hover.
+    // Non-medical disclaimer, local_only privacy indicator, and model pill are visible; no Guest Preview banner.
     expect(getByTestId("wellness-non-medical-notice")).toBeTruthy();
     expect(getByTestId("wellness-local-only-badge")).toBeTruthy();
     expect(
       document.querySelector(`nimi-model-pill[slot-id="${WELLNESS_SLOT_ID}"]`),
     ).not.toBeNull();
+    expect(container.textContent ?? "").not.toMatch(/Guest Preview/i);
+    expect(container.textContent ?? "").not.toMatch(/Disconnected/i);
 
     fireEvent.click(getByTestId("wellness-generate-btn"));
 
@@ -177,8 +212,19 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
       );
     });
 
-    // No redundant error box when Nimi Center already prompted contextually.
+    // Completely silent on connection-required: zero error or notice banners.
     expect(queryByTestId("wellness-error-box")).toBeNull();
+    expect(queryByTestId("wellness-output-card")).toBeNull();
+
+    // Backup button also renders cleanly (no status nag) and returns silently on connection-required.
+    fireEvent.click(getByTestId("nimi-backup-save-card"));
+    await vi.waitFor(() => {
+      expect(requireSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ action: "storage" }),
+      );
+    });
+    expect(queryByTestId("nimi-backup-error-card")).toBeNull();
+    expect(queryByTestId("nimi-backup-feedback-card")).toBeNull();
   });
 
   it("streams wellness reflection via slotId='wellness', supports cancellation, and purges output on sign-out", async () => {

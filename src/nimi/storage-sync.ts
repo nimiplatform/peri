@@ -3,8 +3,10 @@ import {
   waitForNimiShell,
   type NimiAppScope,
   type NimiAppSessionSnapshot,
+  type NimiScopeChangeReason,
   type NimiShellElement,
 } from "@nimiplatform/app-shell";
+import { isNimiStorageNotFoundError } from "@nimiplatform/sdk/app";
 import type { NimiJsonValue } from "@nimiplatform/sdk/contracts";
 import type { Cycle } from "../data/ICycle";
 import {
@@ -13,27 +15,24 @@ import {
   isNimiRuntimeBuild,
   isZhLocale,
 } from "./env";
-import { emitWellnessPurge } from "./wellness";
+import { abortAllNimiWellnessStreams, emitWellnessPurge } from "./wellness";
 
 export const PERI_BACKUP_JSON_PATH = "peri/v1/cycles.json";
 export const PERI_BACKUP_ASSET_PATH = "peri/v1/cycles-payload.json";
 /** Keep direct JSON writes comfortably under Runtime's 256 KiB single-doc limit. */
 export const INLINE_JSON_LIMIT_BYTES = 200 * 1024;
 
-const GUEST_STASH_STORAGE_KEY = "peri-nimi-guest-stash-v1";
-const WORKSPACE_OWNER_STORAGE_KEY = "peri-nimi-workspace-owner-v1";
-
-export type WorkspaceOwner = "guest" | "nimi-account";
-
-export type NimiSyncState =
-  | "guest-local"
-  | "hydrating"
-  | "needs-guest-decision"
+export type NimiBackupStatus =
+  | "idle"
+  | "backing-up"
+  | "restoring"
   | "confirmed"
-  | "syncing"
-  | "dirty"
-  | "disconnected-unsynced"
   | "error";
+
+export type ScopeLossKind =
+  | "transient-disconnect"
+  | "manual-disconnect"
+  | "sign-out-or-revoked";
 
 export interface PeriBackupData {
   readonly cycles: Cycle[];
@@ -69,34 +68,29 @@ interface PeriBackupPointer {
   readonly sizeBytes: number;
 }
 
-export interface PendingGuestDecision {
-  readonly viewKey: string;
-  readonly guestCycleCount: number;
-  readonly remoteBackup: PeriBackupPayload | null;
-}
-
 export interface NimiSyncSnapshot {
   readonly nimiMode: boolean;
   readonly connected: boolean;
-  readonly workspaceOwner: WorkspaceOwner;
-  readonly syncState: NimiSyncState;
+  readonly status: NimiBackupStatus;
   readonly accountLabel: string | null;
   readonly viewKey: string | null;
   readonly revision: number;
   readonly lastConfirmedAt: string | null;
   readonly remoteSummary: PeriBackupSummary | null;
-  readonly dirty: boolean;
   readonly lastError: string | null;
-  readonly pendingGuestDecision: PendingGuestDecision | null;
 }
 
 export interface PeriAppStateBridge {
   readonly getState: () => PeriBackupData;
-  readonly applyState: (
-    data: PeriBackupData,
-    options?: { readonly clearCyclesKeyWhenEmpty?: boolean },
-  ) => Promise<void> | void;
+  readonly applyState: (data: PeriBackupData) => Promise<void> | void;
 }
+
+export type BackupActionResult = "backed-up" | "connection-required" | "error";
+export type RestoreActionResult =
+  | "restored"
+  | "empty"
+  | "connection-required"
+  | "error";
 
 type RuntimeStorage = NimiAppScope["client"]["storage"];
 type SnapshotListener = (snapshot: NimiSyncSnapshot) => void;
@@ -121,26 +115,6 @@ export async function computePrefixedSha256(
     .map((byte) => byte.toString(16).padStart(2, "0"))
     .join("");
   return `sha256:${hex}`;
-}
-
-function isNotFoundError(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
-  const record = error as {
-    code?: unknown;
-    reasonCode?: unknown;
-    status?: unknown;
-    message?: unknown;
-  };
-  const combined =
-    `${String(record.code ?? "")} ${String(record.reasonCode ?? "")} ${String(record.message ?? "")}`.toLowerCase();
-  return (
-    record.status === 404 ||
-    combined.includes("not-found") ||
-    combined.includes("not_found") ||
-    combined.includes("not found") ||
-    combined.includes("enoent") ||
-    combined.includes("missing")
-  );
 }
 
 async function readAssetText(
@@ -208,7 +182,7 @@ export async function readPeriBackup(
   try {
     doc = await storageApi.readJson(PERI_BACKUP_JSON_PATH);
   } catch (error) {
-    if (isNotFoundError(error)) return null;
+    if (isNimiStorageNotFoundError(error)) return null;
     throw error;
   }
 
@@ -241,7 +215,10 @@ export async function readPeriBackup(
 export async function writePeriBackup(
   storageApi: Pick<RuntimeStorage, "writeJson" | "assets">,
   payload: PeriBackupPayload,
-): Promise<{ readonly storedVia: "json" | "assets"; readonly sizeBytes: number }> {
+): Promise<{
+  readonly storedVia: "json" | "assets";
+  readonly sizeBytes: number;
+}> {
   const serialized = JSON.stringify(payload);
   const bytes = new TextEncoder().encode(serialized);
 
@@ -290,114 +267,26 @@ export function summarizePeriData(data: PeriBackupData): PeriBackupSummary {
   };
 }
 
-export function hasNonEmptyGuestCycles(data: PeriBackupData): boolean {
-  return data.cycles.length > 0;
-}
-
-function cycleDateKey(startDate: string): string {
-  const parsed = new Date(startDate);
-  if (Number.isNaN(parsed.getTime())) {
-    return startDate.trim();
+export function classifyScopeLoss(detail?: {
+  readonly retained?: boolean;
+  readonly reason?: NimiScopeChangeReason;
+}): ScopeLossKind {
+  if (detail?.reason === "signed-out" || detail?.reason === "revoked") {
+    return "sign-out-or-revoked";
   }
-  const yyyy = parsed.getFullYear();
-  const mm = String(parsed.getMonth() + 1).padStart(2, "0");
-  const dd = String(parsed.getDate()).padStart(2, "0");
-  return `${yyyy}-${mm}-${dd}`;
-}
-
-export function mergePeriBackupData(
-  remote: PeriBackupData,
-  guest: PeriBackupData,
-): PeriBackupData {
-  const byDate = new Map<string, Cycle>();
-  for (const cycle of remote.cycles) {
-    byDate.set(cycleDateKey(cycle.startDate), { ...cycle });
+  if (detail?.reason === "manual-disconnect") {
+    return "manual-disconnect";
   }
-  for (const cycle of guest.cycles) {
-    const key = cycleDateKey(cycle.startDate);
-    if (!byDate.has(key)) {
-      byDate.set(key, { ...cycle });
-    }
+  if (
+    detail?.retained === true ||
+    detail?.reason === "transient-disconnect"
+  ) {
+    return "transient-disconnect";
   }
-  const mergedCycles = [...byDate.values()].sort(
-    (a, b) => new Date(b.startDate).getTime() - new Date(a.startDate).getTime(),
-  );
-  return {
-    cycles: mergedCycles,
-    maxNumberOfDisplayedCycles: Math.max(
-      remote.maxNumberOfDisplayedCycles || 6,
-      guest.maxNumberOfDisplayedCycles || 6,
-    ),
-    theme: remote.theme ?? guest.theme,
-    language: remote.language ?? guest.language,
-  };
-}
-
-function readStoredOwner(): WorkspaceOwner {
-  if (typeof window === "undefined") return "guest";
-  try {
-    return window.localStorage.getItem(WORKSPACE_OWNER_STORAGE_KEY) ===
-      "nimi-account"
-      ? "nimi-account"
-      : "guest";
-  } catch {
-    return "guest";
+  if (detail?.retained === false) {
+    return "sign-out-or-revoked";
   }
-}
-
-function writeStoredOwner(owner: WorkspaceOwner): void {
-  if (typeof window === "undefined") return;
-  try {
-    if (owner === "nimi-account") {
-      window.localStorage.setItem(WORKSPACE_OWNER_STORAGE_KEY, "nimi-account");
-    } else {
-      window.localStorage.removeItem(WORKSPACE_OWNER_STORAGE_KEY);
-    }
-  } catch {
-    // Ignore storage failures.
-  }
-}
-
-function saveGuestStash(data: PeriBackupData): void {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(GUEST_STASH_STORAGE_KEY, JSON.stringify(data));
-  } catch {
-    // Ignore quota errors.
-  }
-}
-
-function readAndClearGuestStash(): PeriBackupData | null {
-  if (typeof window === "undefined") return null;
-  try {
-    const raw = window.localStorage.getItem(GUEST_STASH_STORAGE_KEY);
-    window.localStorage.removeItem(GUEST_STASH_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<PeriBackupData>;
-    if (Array.isArray(parsed.cycles) && parsed.cycles.every(isValidCycle)) {
-      return {
-        cycles: parsed.cycles,
-        maxNumberOfDisplayedCycles:
-          typeof parsed.maxNumberOfDisplayedCycles === "number"
-            ? parsed.maxNumberOfDisplayedCycles
-            : 6,
-        theme: parsed.theme,
-        language: parsed.language,
-      };
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-function clearGuestStash(): void {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.removeItem(GUEST_STASH_STORAGE_KEY);
-  } catch {
-    // Ignore storage failures.
-  }
+  return "transient-disconnect";
 }
 
 function resolveAccountLabel(
@@ -414,7 +303,7 @@ function resolveAccountLabel(
   return null;
 }
 
-// ── Session & Private Health Backup Controller ──────────────────────────────
+// ── On-Demand Private Health Backup & Session Lifecycle Controller ───────────
 
 export class NimiPeriSyncController {
   private readonly listeners = new Set<SnapshotListener>();
@@ -423,8 +312,6 @@ export class NimiPeriSyncController {
   private shell: NimiShellElement | null = null;
   private activeScope: NimiAppScope | null = null;
   private activeViewKey: string | null = null;
-  private inMemoryGuestStash: PeriBackupData | null = null;
-  private suppressDirtyTracking = false;
   private bridge: PeriAppStateBridge | null = null;
   private cleanupShellListeners: (() => void) | null = null;
   private state: NimiSyncSnapshot;
@@ -433,16 +320,13 @@ export class NimiPeriSyncController {
     this.state = {
       nimiMode: isNimiRuntimeBuild(),
       connected: false,
-      workspaceOwner: readStoredOwner(),
-      syncState: "guest-local",
+      status: "idle",
       accountLabel: null,
       viewKey: null,
       revision: 0,
       lastConfirmedAt: null,
       remoteSummary: null,
-      dirty: false,
       lastError: null,
-      pendingGuestDecision: null,
     };
   }
 
@@ -461,16 +345,6 @@ export class NimiPeriSyncController {
     this.bridge = bridge;
   }
 
-  notifyLocalCyclesChanged(): void {
-    if (this.suppressDirtyTracking) return;
-    if (this.state.workspaceOwner === "nimi-account") {
-      this.setState({
-        dirty: true,
-        syncState: this.state.connected ? "dirty" : "disconnected-unsynced",
-      });
-    }
-  }
-
   private setState(patch: Partial<NimiSyncSnapshot>): void {
     this.state = { ...this.state, ...patch };
     for (const listener of this.listeners) {
@@ -480,6 +354,19 @@ export class NimiPeriSyncController {
         // Ignore subscriber error.
       }
     }
+  }
+
+  private hasCachedAccountState(): boolean {
+    return (
+      this.activeScope !== null ||
+      this.activeViewKey !== null ||
+      this.state.connected ||
+      this.state.accountLabel !== null ||
+      this.state.viewKey !== null ||
+      this.state.revision > 0 ||
+      this.state.lastConfirmedAt !== null ||
+      this.state.remoteSummary !== null
+    );
   }
 
   private captureCurrentData(): PeriBackupData {
@@ -495,36 +382,9 @@ export class NimiPeriSyncController {
     };
   }
 
-  private async applyAppData(
-    data: PeriBackupData,
-    options?: { readonly clearCyclesKeyWhenEmpty?: boolean },
-  ): Promise<void> {
-    if (!this.bridge) return;
-    this.suppressDirtyTracking = true;
-    try {
-      await this.bridge.applyState(data, options);
-    } finally {
-      this.suppressDirtyTracking = false;
-    }
-  }
-
-  private async purgeToGuestWorkspace(): Promise<void> {
-    const stashed = readAndClearGuestStash() ?? this.inMemoryGuestStash;
-    this.inMemoryGuestStash = null;
-    const current = this.captureCurrentData();
-    const nextData: PeriBackupData = stashed ?? {
-      cycles: [],
-      maxNumberOfDisplayedCycles: current.maxNumberOfDisplayedCycles || 6,
-      theme: current.theme,
-      language: current.language,
-    };
-    await this.applyAppData(nextData, { clearCyclesKeyWhenEmpty: true });
-    writeStoredOwner("guest");
-  }
-
   /**
    * Passive startup: observes `<nimi-shell>` without ever calling
-   * `requireNimiRuntime({ silent: false })` or opening Nimi Center.
+   * `requireNimiRuntime` or opening Nimi Center.
    */
   start(): void {
     if (this.started) return;
@@ -545,7 +405,7 @@ export class NimiPeriSyncController {
         this.attachShell(shell);
       })
       .catch(() => {
-        // Running standalone outside Nimi Shell — stay silently in Guest Preview.
+        // Standalone mode outside Nimi Shell — stay quiet.
       });
   }
 
@@ -569,49 +429,54 @@ export class NimiPeriSyncController {
         event as CustomEvent<{
           readonly scope: NimiAppScope | null;
           readonly viewKey: string | null;
+          readonly retained?: boolean;
+          readonly reason?: NimiScopeChangeReason;
         }>
       ).detail;
       if (detail?.scope && !detail.scope.signal.aborted) {
-        void this.handleScopeConnected(
+        this.handleScopeConnected(
           detail.scope,
           detail.viewKey ?? detail.scope.viewKey,
         );
       } else {
-        void this.handleScopeLost({
-          purgeAuthenticatedState:
-            !detail?.viewKey || shell.snapshot?.identity?.status !== "signed-in",
-        });
+        this.handleScopeLost(classifyScopeLoss(detail));
       }
     };
 
     const onRevoked = () => {
-      void this.handleScopeLost({ purgeAuthenticatedState: true });
+      this.handleScopeLost("sign-out-or-revoked");
     };
 
     const onDisconnected = (event: Event) => {
       const detail = (
         event as CustomEvent<{
-          readonly manual: boolean;
-          readonly retained: boolean;
+          readonly manual?: boolean;
+          readonly retained?: boolean;
         }>
       ).detail;
-      void this.handleScopeLost({
-        purgeAuthenticatedState: detail ? !detail.retained : false,
-      });
+      if (detail?.retained === false) {
+        this.handleScopeLost(
+          detail.manual ? "manual-disconnect" : "sign-out-or-revoked",
+        );
+      } else {
+        this.handleScopeLost("transient-disconnect");
+      }
     };
 
     const onStateChange = (event: Event) => {
       const detail = (
         event as CustomEvent<{ readonly snapshot: NimiAppSessionSnapshot }>
       ).detail;
-      const label = resolveAccountLabel(
-        detail?.snapshot ?? shell.snapshot ?? null,
-      );
+      const snapshot = detail?.snapshot ?? shell.snapshot ?? null;
+      const label = resolveAccountLabel(snapshot);
       if (label !== this.state.accountLabel) {
         this.setState({ accountLabel: label });
       }
-      if (detail?.snapshot?.identity?.status === "signed-out") {
-        void this.handleScopeLost({ purgeAuthenticatedState: true });
+      if (
+        snapshot?.identity?.status === "signed-out" &&
+        this.hasCachedAccountState()
+      ) {
+        this.handleScopeLost("sign-out-or-revoked");
       }
     };
 
@@ -627,256 +492,128 @@ export class NimiPeriSyncController {
       shell.removeEventListener("nimi:state-change", onStateChange);
     };
 
-    this.setState({ accountLabel: resolveAccountLabel(shell.snapshot ?? null) });
+    this.setState({
+      accountLabel: resolveAccountLabel(shell.snapshot ?? null),
+    });
     if (shell.scope && !shell.scope.signal.aborted) {
-      void this.handleScopeConnected(shell.scope, shell.scope.viewKey);
+      this.handleScopeConnected(shell.scope, shell.scope.viewKey);
     }
   }
 
-  async handleScopeConnected(
-    scope: NimiAppScope,
-    viewKey: string,
-  ): Promise<void> {
-    const previousViewKey = this.activeViewKey;
+  handleScopeConnected(scope: NimiAppScope, viewKey: string): void {
     const isAccountSwitch =
-      previousViewKey !== null &&
-      previousViewKey !== viewKey &&
-      this.state.workspaceOwner === "nimi-account";
+      this.activeViewKey !== null && this.activeViewKey !== viewKey;
 
     this.activeScope = scope;
     this.activeViewKey = viewKey;
+
+    if (isAccountSwitch) {
+      // Clear private in-memory reflections and backup metadata from the previous account
+      // without ever silently overwriting or wiping Peri's local cycle calendar.
+      emitWellnessPurge();
+      this.setState({
+        connected: true,
+        status: "idle",
+        viewKey,
+        accountLabel: resolveAccountLabel(this.shell?.snapshot ?? null),
+        revision: 0,
+        lastConfirmedAt: null,
+        remoteSummary: null,
+        lastError: null,
+      });
+      return;
+    }
+
     this.setState({
       connected: true,
       viewKey,
       accountLabel: resolveAccountLabel(this.shell?.snapshot ?? null),
-      syncState: "hydrating",
       lastError: null,
-    });
-
-    if (isAccountSwitch) {
-      emitWellnessPurge();
-      await this.purgeToGuestWorkspace();
-    }
-
-    let remoteBackup: PeriBackupPayload | null;
-    try {
-      remoteBackup = await readPeriBackup(scope.client.storage);
-    } catch (error) {
-      this.setState({
-        syncState: "error",
-        lastError: error instanceof Error ? error.message : String(error),
-      });
-      return;
-    }
-
-    if (this.activeScope !== scope || scope.signal.aborted) return;
-
-    const currentData = this.captureCurrentData();
-    const owner = this.state.workspaceOwner;
-
-    if (owner === "guest" && hasNonEmptyGuestCycles(currentData)) {
-      // Strict guest isolation: NEVER silently merge guest cycles into a Nimi PC account!
-      this.setState({
-        syncState: "needs-guest-decision",
-        remoteSummary: remoteBackup ? remoteBackup.summary : null,
-        revision: remoteBackup?.revision ?? 0,
-        lastConfirmedAt: remoteBackup?.updatedAt ?? null,
-        pendingGuestDecision: {
-          viewKey,
-          guestCycleCount: currentData.cycles.length,
-          remoteBackup,
-        },
-      });
-      return;
-    }
-
-    if (owner === "guest") {
-      // Empty guest workspace: safe to switch to authenticated Nimi account workspace.
-      writeStoredOwner("nimi-account");
-      if (remoteBackup) {
-        await this.applyAppData(remoteBackup.data);
-        this.setState({
-          workspaceOwner: "nimi-account",
-          syncState: "confirmed",
-          revision: remoteBackup.revision,
-          lastConfirmedAt: remoteBackup.updatedAt,
-          remoteSummary: remoteBackup.summary,
-          dirty: false,
-          pendingGuestDecision: null,
-        });
-      } else {
-        this.setState({
-          workspaceOwner: "nimi-account",
-          syncState: "dirty",
-          revision: 0,
-          lastConfirmedAt: null,
-          remoteSummary: null,
-          dirty: false,
-          pendingGuestDecision: null,
-        });
-      }
-      return;
-    }
-
-    // Reconnect on same Nimi account viewKey.
-    this.setState({
-      syncState: this.state.dirty
-        ? "dirty"
-        : remoteBackup
-          ? "confirmed"
-          : "dirty",
-      revision: Math.max(this.state.revision, remoteBackup?.revision ?? 0),
-      lastConfirmedAt: remoteBackup?.updatedAt ?? this.state.lastConfirmedAt,
-      remoteSummary: remoteBackup?.summary ?? this.state.remoteSummary,
-      pendingGuestDecision: null,
     });
   }
 
-  async handleScopeLost(options: {
-    readonly purgeAuthenticatedState: boolean;
-  }): Promise<void> {
-    emitWellnessPurge();
+  handleScopeLost(kind: ScopeLossKind): void {
     this.activeScope = null;
 
-    if (options.purgeAuthenticatedState) {
-      const wasAuthenticated = this.state.workspaceOwner === "nimi-account";
-      this.activeViewKey = null;
-      writeStoredOwner("guest");
+    if (kind === "transient-disconnect") {
+      // Transient disconnect (retained: true / reason: 'transient-disconnect'):
+      // ONLY abort in-flight AI streams. NEVER clear active cycle calendar,
+      // local health logs, displayed wellness reflections, or retained metadata.
+      abortAllNimiWellnessStreams();
       this.setState({
         connected: false,
-        workspaceOwner: "guest",
-        syncState: "guest-local",
-        accountLabel: null,
+        status:
+          this.state.status === "backing-up" ||
+          this.state.status === "restoring"
+            ? "idle"
+            : this.state.status,
+      });
+      return;
+    }
+
+    if (kind === "manual-disconnect") {
+      abortAllNimiWellnessStreams();
+      this.activeViewKey = null;
+      this.setState({
+        connected: false,
+        status: "idle",
         viewKey: null,
         revision: 0,
         lastConfirmedAt: null,
         remoteSummary: null,
-        dirty: false,
         lastError: null,
-        pendingGuestDecision: null,
       });
-      if (wasAuthenticated) {
-        await this.purgeToGuestWorkspace();
-      }
       return;
     }
 
+    // Explicit sign-out or revocation: cancel in-flight streams, clear in-memory
+    // sensitive AI reflections, and clear private Nimi PC backup metadata cache.
+    // Active local cycle calendar and local health logs are NEVER wiped.
+    emitWellnessPurge();
+    this.activeViewKey = null;
     this.setState({
       connected: false,
-      pendingGuestDecision: null,
-      syncState:
-        this.state.workspaceOwner === "nimi-account"
-          ? "disconnected-unsynced"
-          : "guest-local",
-    });
-  }
-
-  // ── Explicit guest isolation resolutions ─────────────────────────────────
-
-  async importGuestIntoNimiAccount(): Promise<boolean> {
-    const decision = this.state.pendingGuestDecision;
-    const scope = this.activeScope;
-    if (!decision || !scope || scope.signal.aborted) return false;
-
-    const guestData = this.captureCurrentData();
-    const mergedData = decision.remoteBackup
-      ? mergePeriBackupData(decision.remoteBackup.data, guestData)
-      : guestData;
-
-    await this.applyAppData(mergedData);
-    writeStoredOwner("nimi-account");
-    clearGuestStash();
-    this.inMemoryGuestStash = null;
-    this.setState({
-      workspaceOwner: "nimi-account",
-      pendingGuestDecision: null,
-      revision: decision.remoteBackup?.revision ?? 0,
-    });
-
-    return this.backupToNimiPc();
-  }
-
-  async loadRemoteBackupAndStashGuest(): Promise<void> {
-    const decision = this.state.pendingGuestDecision;
-    if (!decision) return;
-
-    const guestData = this.captureCurrentData();
-    saveGuestStash(guestData);
-    this.inMemoryGuestStash = guestData;
-    writeStoredOwner("nimi-account");
-
-    if (decision.remoteBackup) {
-      await this.applyAppData(decision.remoteBackup.data);
-      this.setState({
-        workspaceOwner: "nimi-account",
-        syncState: "confirmed",
-        revision: decision.remoteBackup.revision,
-        lastConfirmedAt: decision.remoteBackup.updatedAt,
-        remoteSummary: decision.remoteBackup.summary,
-        dirty: false,
-        pendingGuestDecision: null,
-      });
-      return;
-    }
-
-    await this.applyAppData(
-      {
-        cycles: [],
-        maxNumberOfDisplayedCycles: guestData.maxNumberOfDisplayedCycles || 6,
-        theme: guestData.theme,
-        language: guestData.language,
-      },
-      { clearCyclesKeyWhenEmpty: true },
-    );
-    this.setState({
-      workspaceOwner: "nimi-account",
-      syncState: "dirty",
+      status: "idle",
+      accountLabel: null,
+      viewKey: null,
       revision: 0,
       lastConfirmedAt: null,
       remoteSummary: null,
-      dirty: false,
-      pendingGuestDecision: null,
-    });
-  }
-
-  keepGuestLocalWithoutSync(): void {
-    this.setState({
-      pendingGuestDecision: null,
-      workspaceOwner: "guest",
-      syncState: "guest-local",
+      lastError: null,
     });
   }
 
   // ── User-initiated explicit Backup & Restore ─────────────────────────────
 
-  async backupToNimiPc(): Promise<boolean> {
+  async backupToNimiPc(): Promise<BackupActionResult> {
     const zh = isZhLocale();
-    let scope = this.activeScope;
-    if (!scope || scope.signal.aborted) {
-      const guard = await guardNimiRuntime({
-        feature: zh ? "Nimi PC 私密健康备份" : "Nimi PC Private Health Backup",
-        action: "storage",
-      });
-      if (!guard.ok) {
-        if (!isBlockedNimiResult(guard)) {
-          this.setState({
-            syncState: "error",
-            lastError: zh
-              ? "Nimi PC 存储当前不可用。"
-              : "Nimi PC storage is unavailable.",
-          });
-        }
-        return false;
+    const guard = await guardNimiRuntime({
+      feature: zh ? "Nimi PC 私密健康备份" : "Nimi PC Private Health Backup",
+      action: "storage",
+    });
+    if (!guard.ok) {
+      if (isBlockedNimiResult(guard)) {
+        return "connection-required";
       }
-      scope = guard.scope;
-      this.activeScope = scope;
-      this.activeViewKey = scope.viewKey;
       this.setState({
-        connected: true,
-        viewKey: scope.viewKey,
-        accountLabel: resolveAccountLabel(this.shell?.snapshot ?? null),
+        status: "error",
+        lastError: zh
+          ? "Nimi PC 存储当前不可用。"
+          : "Nimi PC storage is unavailable.",
       });
+      return "error";
     }
+
+    const { scope } = guard;
+    this.activeScope = scope;
+    this.activeViewKey = scope.viewKey;
+    this.setState({
+      connected: true,
+      viewKey: scope.viewKey,
+      accountLabel: resolveAccountLabel(this.shell?.snapshot ?? null),
+      status: "backing-up",
+      lastError: null,
+    });
 
     const currentData = this.captureCurrentData();
     const summary = summarizePeriData(currentData);
@@ -893,114 +630,90 @@ export class NimiPeriSyncController {
       data: currentData,
     };
 
-    this.setState({ syncState: "syncing", lastError: null });
     try {
       await writePeriBackup(scope.client.storage, payload);
       if (this.activeScope !== scope || scope.signal.aborted) {
-        this.setState({ syncState: "disconnected-unsynced", dirty: true });
-        return false;
+        this.setState({ status: "idle" });
+        return "error";
       }
-      writeStoredOwner("nimi-account");
-      clearGuestStash();
-      this.inMemoryGuestStash = null;
       this.setState({
-        workspaceOwner: "nimi-account",
-        syncState: "confirmed",
+        status: "confirmed",
         revision: nextRevision,
         lastConfirmedAt: updatedAt,
         remoteSummary: summary,
-        dirty: false,
         lastError: null,
-        pendingGuestDecision: null,
       });
-      return true;
+      return "backed-up";
     } catch (error) {
       this.setState({
-        syncState: "error",
-        dirty: true,
+        status: "error",
         lastError: error instanceof Error ? error.message : String(error),
       });
-      return false;
+      return "error";
     }
   }
 
-  async restoreFromNimiPc(): Promise<
-    "restored" | "empty" | "connection-required" | "error"
-  > {
+  async restoreFromNimiPc(): Promise<RestoreActionResult> {
     const zh = isZhLocale();
-    let scope = this.activeScope;
-    if (!scope || scope.signal.aborted) {
-      const guard = await guardNimiRuntime({
-        feature: zh
-          ? "从 Nimi PC 恢复私密健康备份"
-          : "Restore Private Health Backup from Nimi PC",
-        action: "storage",
-      });
-      if (!guard.ok) {
-        if (isBlockedNimiResult(guard)) {
-          return "connection-required";
-        }
-        this.setState({
-          syncState: "error",
-          lastError: zh
-            ? "Nimi PC 存储当前不可用。"
-            : "Nimi PC storage is unavailable.",
-        });
-        return "error";
+    const guard = await guardNimiRuntime({
+      feature: zh
+        ? "从 Nimi PC 恢复私密健康备份"
+        : "Restore Private Health Backup from Nimi PC",
+      action: "storage",
+    });
+    if (!guard.ok) {
+      if (isBlockedNimiResult(guard)) {
+        return "connection-required";
       }
-      scope = guard.scope;
-      this.activeScope = scope;
-      this.activeViewKey = scope.viewKey;
       this.setState({
-        connected: true,
-        viewKey: scope.viewKey,
-        accountLabel: resolveAccountLabel(this.shell?.snapshot ?? null),
+        status: "error",
+        lastError: zh
+          ? "Nimi PC 存储当前不可用。"
+          : "Nimi PC storage is unavailable.",
       });
+      return "error";
     }
 
-    this.setState({ syncState: "hydrating", lastError: null });
+    const { scope } = guard;
+    this.activeScope = scope;
+    this.activeViewKey = scope.viewKey;
+    this.setState({
+      connected: true,
+      viewKey: scope.viewKey,
+      accountLabel: resolveAccountLabel(this.shell?.snapshot ?? null),
+      status: "restoring",
+      lastError: null,
+    });
+
     try {
       const remoteBackup = await readPeriBackup(scope.client.storage);
       if (this.activeScope !== scope || scope.signal.aborted) {
-        this.setState({ syncState: "disconnected-unsynced" });
+        this.setState({ status: "idle" });
         return "error";
       }
       if (!remoteBackup) {
         this.setState({
-          syncState:
-            this.state.workspaceOwner === "nimi-account"
-              ? "dirty"
-              : "guest-local",
+          status: "idle",
           remoteSummary: null,
+          lastError: null,
         });
         return "empty";
       }
 
-      // If switching from non-empty guest data during explicit restore, stash guest data safely.
-      if (this.state.workspaceOwner === "guest") {
-        const guestData = this.captureCurrentData();
-        if (hasNonEmptyGuestCycles(guestData)) {
-          saveGuestStash(guestData);
-          this.inMemoryGuestStash = guestData;
-        }
+      if (this.bridge) {
+        await this.bridge.applyState(remoteBackup.data);
       }
-
-      await this.applyAppData(remoteBackup.data);
-      writeStoredOwner("nimi-account");
       this.setState({
-        workspaceOwner: "nimi-account",
-        syncState: "confirmed",
+        status: "confirmed",
         revision: remoteBackup.revision,
         lastConfirmedAt: remoteBackup.updatedAt,
         remoteSummary: remoteBackup.summary,
-        dirty: false,
         lastError: null,
-        pendingGuestDecision: null,
       });
       return "restored";
     } catch (error) {
       this.setState({
-        syncState: "error",
+        status: "error",
         lastError: error instanceof Error ? error.message : String(error),
       });
       return "error";

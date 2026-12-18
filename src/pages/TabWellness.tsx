@@ -2,11 +2,7 @@ import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { IonContent, IonIcon, IonPage } from "@ionic/react";
 import { shieldCheckmarkOutline } from "ionicons/icons";
 import { CyclesContext, SettingsContext, ThemeContext } from "../state/Context";
-import {
-  formatConnectionRequiredMessage,
-  isZhLocale,
-  WELLNESS_SLOT_ID,
-} from "../nimi/env";
+import { isZhLocale, WELLNESS_SLOT_ID } from "../nimi/env";
 import {
   buildAnonymizedCycleSummary,
   formatAnonymizedWellnessInput,
@@ -31,7 +27,6 @@ const TabWellness = () => {
 
   const [streaming, setStreaming] = useState(false);
   const [outputText, setOutputText] = useState("");
-  const [noticeText, setNoticeText] = useState<string | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
@@ -66,7 +61,6 @@ const TabWellness = () => {
       setStreaming(false);
       setOutputText("");
       setPersonalNote("");
-      setNoticeText(null);
       setErrorText(null);
     });
   }, []);
@@ -85,7 +79,6 @@ const TabWellness = () => {
 
     setStreaming(true);
     setOutputText("");
-    setNoticeText(null);
     setErrorText(null);
     setCopied(false);
 
@@ -102,16 +95,7 @@ const TabWellness = () => {
 
     setStreaming(false);
     if (result.status === "connection-required") {
-      // Nimi Center opens contextually when prompted; show calm non-error guidance inline.
-      if (!result.prompted) {
-        setNoticeText(
-          formatConnectionRequiredMessage(
-            result.reason,
-            zh ? "私密健康洞察" : "Private Wellness Reflection",
-            WELLNESS_SLOT_ID,
-          ),
-        );
-      }
+      // Nimi Center handles connection / local_only slot guidance contextually — stay silent.
       return;
     }
     if (result.status === "cancelled") {
@@ -343,16 +327,6 @@ const TabWellness = () => {
                   </button>
                 )}
               </div>
-
-              {noticeText && (
-                <div
-                  className="wellness-notice-box"
-                  role="status"
-                  data-testid="wellness-notice-box"
-                >
-                  {noticeText}
-                </div>
-              )}
 
               {errorText && (
                 <div

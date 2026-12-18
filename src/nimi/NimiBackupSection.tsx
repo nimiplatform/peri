@@ -1,8 +1,8 @@
-import { useContext, useState } from "react";
+import { useContext, useEffect, useState } from "react";
 import { IonItem, IonLabel } from "@ionic/react";
 import { ThemeContext } from "../state/Context";
 import { isZhLocale } from "./env";
-import { nimiPeriSync, PERI_BACKUP_JSON_PATH } from "./storage-sync";
+import { nimiPeriSync } from "./storage-sync";
 import { useNimiSync } from "./useNimiSync";
 import "./NimiBackup.css";
 
@@ -10,80 +10,25 @@ interface NimiBackupSectionProps {
   variant: "menu" | "card";
 }
 
-function formatSyncStatus(
-  syncState: ReturnType<typeof useNimiSync>["syncState"],
+function formatLastBackupMeta(
   lastConfirmedAt: string | null,
   cycleCount: number | null,
   zh: boolean,
-): { text: string; tone: "normal" | "warning" | "error" } {
-  switch (syncState) {
-    case "confirmed": {
-      const timeLabel = lastConfirmedAt
-        ? new Date(lastConfirmedAt).toLocaleTimeString([], {
-            hour: "2-digit",
-            minute: "2-digit",
-          })
-        : "";
-      const countPart =
-        cycleCount !== null
-          ? zh
-            ? ` · ${cycleCount} 条周期`
-            : ` · ${cycleCount} cycle(s)`
-          : "";
-      return {
-        text: zh
-          ? `已备份至 Nimi PC${timeLabel ? `（${timeLabel}）` : ""}${countPart}`
-          : `Backed up to Nimi PC${timeLabel ? ` (${timeLabel})` : ""}${countPart}`,
-        tone: "normal",
-      };
-    }
-    case "syncing":
-      return {
-        text: zh ? "正在备份至 Nimi PC…" : "Backing up to Nimi PC…",
-        tone: "normal",
-      };
-    case "hydrating":
-      return {
-        text: zh ? "正在读取 Nimi PC 备份…" : "Checking Nimi PC backup…",
-        tone: "normal",
-      };
-    case "dirty":
-      return {
-        text: zh
-          ? "本地有尚未备份到 Nimi PC 的更新"
-          : "Local changes are not yet backed up to Nimi PC",
-        tone: "warning",
-      };
-    case "disconnected-unsynced":
-      return {
-        text: zh
-          ? "已断开 Nimi PC — 改动仅保存在本地，尚未备份"
-          : "Disconnected — changes are local only and not saved to Nimi PC",
-        tone: "warning",
-      };
-    case "needs-guest-decision":
-      return {
-        text: zh
-          ? "等待确认是否导入本地访客周期记录"
-          : "Waiting for guest cycle import choice",
-        tone: "warning",
-      };
-    case "error":
-      return {
-        text: zh
-          ? "Nimi PC 备份出错，请重试"
-          : "Nimi PC backup error — please retry",
-        tone: "error",
-      };
-    case "guest-local":
-    default:
-      return {
-        text: zh
-          ? "本地访客模式（仅保存在当前浏览器，未同步至 Nimi PC）"
-          : "Guest Preview (local browser only — not backed up to Nimi PC)",
-        tone: "normal",
-      };
-  }
+): string | null {
+  if (!lastConfirmedAt) return null;
+  const timeLabel = new Date(lastConfirmedAt).toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  const countPart =
+    cycleCount !== null
+      ? zh
+        ? ` · ${cycleCount} 条周期`
+        : ` · ${cycleCount} cycle(s)`
+      : "";
+  return zh
+    ? `最近备份：${timeLabel}${countPart}`
+    : `Last backup: ${timeLabel}${countPart}`;
 }
 
 export function NimiBackupSection({ variant }: NimiBackupSectionProps) {
@@ -95,10 +40,20 @@ export function NimiBackupSection({ variant }: NimiBackupSectionProps) {
   const [feedback, setFeedback] = useState<string | null>(null);
   const zh = isZhLocale();
 
+  // Clear action feedback when private Nimi PC backup metadata is cleared on sign-out/revocation.
+  useEffect(() => {
+    if (
+      sync.lastConfirmedAt === null &&
+      sync.viewKey === null &&
+      !sync.connected
+    ) {
+      setFeedback(null);
+    }
+  }, [sync.lastConfirmedAt, sync.viewKey, sync.connected]);
+
   if (!sync.nimiMode) return null;
 
-  const status = formatSyncStatus(
-    sync.syncState,
+  const lastBackupMeta = formatLastBackupMeta(
     sync.lastConfirmedAt,
     sync.remoteSummary?.cycleCount ?? null,
     zh,
@@ -106,21 +61,22 @@ export function NimiBackupSection({ variant }: NimiBackupSectionProps) {
 
   const busy =
     busyAction !== null ||
-    sync.syncState === "syncing" ||
-    sync.syncState === "hydrating";
+    sync.status === "backing-up" ||
+    sync.status === "restoring";
 
   const handleBackup = async () => {
     setBusyAction("backup");
     setFeedback(null);
     try {
-      const ok = await nimiPeriSync.backupToNimiPc();
-      if (ok) {
+      const result = await nimiPeriSync.backupToNimiPc();
+      if (result === "backed-up") {
         setFeedback(
           zh
             ? "已将私密周期记录备份至 Nimi PC。"
             : "Cycle history backed up to your Nimi PC.",
         );
       }
+      // On "connection-required", Nimi Center slides out contextually — stay silent.
     } finally {
       setBusyAction(null);
     }
@@ -144,18 +100,11 @@ export function NimiBackupSection({ variant }: NimiBackupSectionProps) {
             : "No Peri backup found on your Nimi PC yet.",
         );
       }
+      // On "connection-required", Nimi Center slides out contextually — stay silent.
     } finally {
       setBusyAction(null);
     }
   };
-
-  const statusClass = [
-    "nimi-backup-status",
-    status.tone === "warning" ? "nimi-backup-status--warning" : "",
-    status.tone === "error" ? "nimi-backup-status--error" : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
 
   if (variant === "menu") {
     return (
@@ -169,13 +118,14 @@ export function NimiBackupSection({ variant }: NimiBackupSectionProps) {
           </IonLabel>
         </IonItem>
         <div className="nimi-backup-menu-section">
-          <p
-            className={statusClass}
-            data-testid="nimi-backup-status-menu"
-          >
-            {status.text}
-            {sync.lastError ? ` (${sync.lastError})` : ""}
-          </p>
+          {lastBackupMeta && (
+            <p
+              className="nimi-backup-meta"
+              data-testid="nimi-backup-meta-menu"
+            >
+              {lastBackupMeta}
+            </p>
+          )}
           <div className="nimi-backup-actions">
             <button
               type="button"
@@ -216,8 +166,18 @@ export function NimiBackupSection({ variant }: NimiBackupSectionProps) {
             <p
               className="nimi-backup-feedback"
               role="status"
+              data-testid="nimi-backup-feedback-menu"
             >
               {feedback}
+            </p>
+          )}
+          {sync.lastError && (
+            <p
+              className="nimi-backup-error"
+              role="alert"
+              data-testid="nimi-backup-error-menu"
+            >
+              {sync.lastError}
             </p>
           )}
         </div>
@@ -235,15 +195,15 @@ export function NimiBackupSection({ variant }: NimiBackupSectionProps) {
         <h3 className="nimi-backup-card-title">
           {zh ? "Nimi PC 私密健康备份与恢复" : "Nimi PC Private Health Backup"}
         </h3>
-        <span className="nimi-backup-path-hint">{PERI_BACKUP_JSON_PATH}</span>
       </div>
-      <p
-        className={statusClass}
-        data-testid="nimi-backup-status-card"
-      >
-        {status.text}
-        {sync.lastError ? ` (${sync.lastError})` : ""}
-      </p>
+      {lastBackupMeta && (
+        <p
+          className="nimi-backup-meta"
+          data-testid="nimi-backup-meta-card"
+        >
+          {lastBackupMeta}
+        </p>
+      )}
       <div className="nimi-backup-actions">
         <button
           type="button"
@@ -284,8 +244,18 @@ export function NimiBackupSection({ variant }: NimiBackupSectionProps) {
         <p
           className="nimi-backup-feedback"
           role="status"
+          data-testid="nimi-backup-feedback-card"
         >
           {feedback}
+        </p>
+      )}
+      {sync.lastError && (
+        <p
+          className="nimi-backup-error"
+          role="alert"
+          data-testid="nimi-backup-error-card"
+        >
+          {sync.lastError}
         </p>
       )}
     </section>
