@@ -10,7 +10,8 @@ import {
   vi,
 } from "vitest";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
-import type { NimiAppScope, NimiShellElement } from "@nimiplatform/app-shell";
+import { Preferences } from "@capacitor/preferences";
+import type { NimiAppScope } from "@nimiplatform/app-shell";
 import type { NimiLocalAppTextTurnEvent } from "@nimiplatform/sdk/app";
 import App from "../App";
 import TabWellness from "../pages/TabWellness";
@@ -404,11 +405,11 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
     const { scope } = createMockScope(() => ({
       cancel: vi.fn().mockResolvedValue(undefined),
       async *[Symbol.asyncIterator]() {
-        yield {
+        yield Promise.resolve({
           type: "failed",
           reasonCode: "ROUTE_POLICY_CONSTRAINT_LOCAL_ONLY",
           actionHint: "Select an on-device model in Nimi Center.",
-        } as unknown as NimiLocalAppTextTurnEvent;
+        } as unknown as NimiLocalAppTextTurnEvent);
       },
     }));
 
@@ -472,9 +473,7 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
       startDate: "2026-05-19T00:00:00.000Z",
     };
 
-    const siblingShell = document.createElement(
-      "nimi-shell",
-    ) as NimiShellElement;
+    const siblingShell = document.createElement("nimi-shell");
     Object.defineProperty(siblingShell, "scope", {
       value: null,
       writable: true,
@@ -482,12 +481,14 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
     });
     Object.defineProperty(siblingShell, "snapshot", {
       value: {
+        webView: null,
+        pendingRevocation: false,
         identity: { status: "signed-out" },
         runtime: { status: "disconnected" },
         busy: "none",
         issue: null,
-        pendingRevocation: false,
-        webView: null,
+        revoked: false,
+        view: null,
       },
       writable: true,
       configurable: true,
@@ -529,21 +530,22 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
         } satisfies PeriBackupPayload,
       ],
     ]);
-    const writeJsonSpyA = vi.fn(async (p: string, val: unknown) => {
+    const writeJsonSpyA = vi.fn((p: string, val: unknown) => {
       remoteDocsA.set(p, structuredClone(val));
+      return Promise.resolve();
     });
     const scopeA = {
       viewKey: "connection-a-1",
       signal: new AbortController().signal,
       client: {
         storage: {
-          readJson: vi.fn(async (p: string) => {
+          readJson: vi.fn((p: string) => {
             if (!remoteDocsA.has(p)) {
-              throw Object.assign(new Error("not-found"), {
-                code: "not-found",
-              });
+              return Promise.reject(
+                Object.assign(new Error("not-found"), { code: "not-found" }),
+              );
             }
-            return { value: remoteDocsA.get(p) };
+            return Promise.resolve({ value: remoteDocsA.get(p) });
           }),
           writeJson: writeJsonSpyA,
           assets: { read: vi.fn(), write: vi.fn() },
@@ -558,6 +560,8 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
     });
     Object.defineProperty(siblingShell, "snapshot", {
       value: {
+        webView: null,
+        pendingRevocation: false,
         identity: {
           status: "signed-in",
           user: { displayName: "Alice", accountId: "user-A" },
@@ -567,8 +571,8 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
         runtime: { status: "connected", scope: scopeA },
         busy: "none",
         issue: null,
-        pendingRevocation: false,
-        webView: { viewKey: "web-A-1", scope: scopeA },
+        revoked: false,
+        view: { viewKey: "web-A-1", scope: scopeA },
       },
       writable: true,
       configurable: true,
@@ -605,7 +609,7 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
     expect(await storage.getUnsafe.cycles()).toEqual([syntheticGuestCycle]);
 
     // 5. Explicit sign-out immediately clears Account A's personal record from UI & localStorage
-    await act(async () => {
+    act(() => {
       siblingShell.dispatchEvent(
         new CustomEvent("nimi:scope-change", {
           detail: {
@@ -668,6 +672,8 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
     });
     Object.defineProperty(siblingShell, "snapshot", {
       value: {
+        webView: null,
+        pendingRevocation: false,
         identity: {
           status: "signed-in",
           user: { displayName: "Bea", accountId: "user-B" },
@@ -677,14 +683,14 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
         runtime: { status: "connected", scope: scopeB },
         busy: "none",
         issue: null,
-        pendingRevocation: false,
-        webView: { viewKey: "web-B-1", scope: scopeB },
+        revoked: false,
+        view: { viewKey: "web-B-1", scope: scopeB },
       },
       writable: true,
       configurable: true,
     });
 
-    await act(async () => {
+    act(() => {
       siblingShell.dispatchEvent(
         new CustomEvent("nimi:scope-change", {
           detail: {
@@ -715,7 +721,99 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
     guestReopen.unmount();
   });
 
-  it("never leaks personal records into guest view across pendingRevocation/revocation reasonCode or manual-disconnect followed by nimi:state-change-only signed-out", async () => {
+  it("keeps unidentified Desktop restores in memory across reconnects without reopening a previous connection-1", async () => {
+    window.localStorage.clear();
+    const [guest, privateA, legacy] = createSampleCycles();
+    const legacyKey = `${ACCOUNT_CYCLES_KEY_PREFIX}connection-1`;
+    await Preferences.set({ key: legacyKey, value: JSON.stringify([legacy]) });
+    await storage.set.cycles([guest]);
+    await storage.account.setCycles("account:other", [legacy]);
+
+    const shell = document.createElement("nimi-shell");
+    document.body.prepend(shell);
+    const connect = (signal: AbortSignal, viewKey: string) => {
+      const backup: PeriBackupPayload = {
+        format: "peri.nimi-backup/v1",
+        schemaVersion: 1,
+        revision: 1,
+        updatedAt: "2026-12-20T00:00:00Z",
+        clientId: "desktop",
+        summary: { cycleCount: 1, maxNumberOfDisplayedCycles: 6 },
+        data: { cycles: [privateA], maxNumberOfDisplayedCycles: 6 },
+      };
+      const writeJson =
+        vi.fn<(path: string, payload: PeriBackupPayload) => void>();
+      const scope = {
+        viewKey,
+        signal: new AbortController().signal,
+        client: {
+          storage: {
+            readJson: () => Promise.resolve({ value: backup }),
+            writeJson,
+          },
+        },
+      } as unknown as NimiAppScope;
+      Object.defineProperties(shell, {
+        scope: { value: scope, configurable: true },
+        snapshot: {
+          configurable: true,
+          value: {
+            identity: {
+              status: "signed-in",
+              user: { displayName: "Same name" },
+              viewKey: "identity-1",
+              signal,
+            },
+            runtime: { status: "connected", scope },
+            view: { viewKey, scope },
+            revoked: false,
+          },
+        },
+      });
+      setRequireRuntimeOverride(() => Promise.resolve({ ok: true, scope }));
+      return { scope, writeJson };
+    };
+
+    const identity = new AbortController().signal;
+    connect(identity, "connection-1");
+    const first = render(<App />);
+    await act(async () => {
+      expect(await nimiPeriSync.restoreFromNimiPc()).toBe("restored");
+    });
+    expect((await Preferences.get({ key: legacyKey })).value).toBe(
+      JSON.stringify([legacy]),
+    );
+    expect(await storage.getUnsafe.cycles()).toEqual([guest]);
+    act(() => nimiPeriSync.handleScopeLost("transient-disconnect"));
+    const retained = connect(identity, "connection-2");
+    act(() =>
+      nimiPeriSync.handleScopeConnected(retained.scope, "connection-2"),
+    );
+    await act(async () => {
+      expect(await nimiPeriSync.backupToNimiPc()).toBe("backed-up");
+    });
+    expect(retained.writeJson.mock.calls[0][1].data.cycles).toEqual([privateA]);
+    first.unmount();
+    nimiPeriSync.stop();
+
+    const next = connect(new AbortController().signal, "connection-1");
+    render(<App />);
+    await act(() => Promise.resolve());
+    await act(async () => {
+      expect(await nimiPeriSync.backupToNimiPc()).toBe("backed-up");
+    });
+    expect(next.writeJson.mock.calls[0][1].data.cycles).toEqual([guest]);
+    act(() =>
+      nimiPeriSync.handleScopeLost("sign-out-or-revoked", "signed-out"),
+    );
+    expect((await Preferences.get({ key: legacyKey })).value).toBe(
+      JSON.stringify([legacy]),
+    );
+    expect(await storage.account.getCycles("account:other")).toEqual([legacy]);
+    expect(await storage.getUnsafe.cycles()).toEqual([guest]);
+  });
+
+  it("never leaks personal records into guest view across revoked/revocation reasonCode or manual-disconnect followed by nimi:state-change-only signed-out", async () => {
     window.localStorage.clear();
     const guestSyntheticCycle: Cycle = {
       cycleLength: 28,
@@ -753,16 +851,16 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
       signal: new AbortController().signal,
       client: {
         storage: {
-          readJson: vi.fn(async (p: string) => ({ value: remoteDocs.get(p) })),
+          readJson: vi.fn((p: string) =>
+            Promise.resolve({ value: remoteDocs.get(p) }),
+          ),
           writeJson: vi.fn(),
           assets: { read: vi.fn(), write: vi.fn() },
         },
       },
     } as unknown as NimiAppScope;
 
-    const siblingShell = document.createElement(
-      "nimi-shell",
-    ) as NimiShellElement;
+    const siblingShell = document.createElement("nimi-shell");
     Object.defineProperty(siblingShell, "scope", {
       value: scope,
       writable: true,
@@ -770,6 +868,8 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
     });
     Object.defineProperty(siblingShell, "snapshot", {
       value: {
+        webView: null,
+        pendingRevocation: false,
         identity: {
           status: "signed-in",
           user: { displayName: "Clara", accountId: "user-C" },
@@ -779,8 +879,8 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
         runtime: { status: "connected", scope },
         busy: "none",
         issue: null,
-        pendingRevocation: false,
-        webView: { viewKey: "web-1-1", scope },
+        revoked: false,
+        view: { viewKey: "web-1-1", scope },
       },
       writable: true,
       configurable: true,
@@ -801,12 +901,14 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
       secretPersonalCycle,
     ]);
 
-    // Revocation via nimi:state-change (pendingRevocation: true + RUNTIME_CLIENT_SOURCE_PAUSED)
-    await act(async () => {
+    // Revocation via nimi:state-change (revoked: true + RUNTIME_CLIENT_SOURCE_PAUSED)
+    act(() => {
       siblingShell.dispatchEvent(
         new CustomEvent("nimi:state-change", {
           detail: {
             snapshot: {
+              webView: null,
+              pendingRevocation: false,
               identity: { status: "signed-out" },
               runtime: { status: "disconnected" },
               busy: "none",
@@ -815,8 +917,8 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
                 message: "Paused",
                 reasonCode: "RUNTIME_CLIENT_SOURCE_PAUSED",
               },
-              pendingRevocation: true,
-              webView: null,
+              revoked: true,
+              view: null,
             },
           },
         }),
@@ -831,17 +933,19 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
     expect(await storage.getUnsafe.cycles()).toEqual([guestSyntheticCycle]);
 
     // Subsequent nimi:state-change-only explicit signed-out clears revocation latch & keeps guest untouched
-    await act(async () => {
+    act(() => {
       siblingShell.dispatchEvent(
         new CustomEvent("nimi:state-change", {
           detail: {
             snapshot: {
+              webView: null,
+              pendingRevocation: false,
               identity: { status: "signed-out" },
               runtime: { status: "disconnected", reason: "signed-out" },
               busy: "none",
               issue: null,
-              pendingRevocation: false,
-              webView: null,
+              revoked: false,
+              view: null,
             },
           },
         }),
@@ -854,7 +958,9 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
     for (let i = 0; i < window.localStorage.length; i += 1) {
       const key = window.localStorage.key(i)!;
       expect(key).not.toContain(ACCOUNT_CYCLES_KEY_PREFIX);
-      expect(window.localStorage.getItem(key) ?? "").not.toContain("2026-06-21");
+      expect(window.localStorage.getItem(key) ?? "").not.toContain(
+        "2026-06-21",
+      );
     }
 
     rendered.unmount();

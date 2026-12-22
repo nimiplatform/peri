@@ -125,10 +125,9 @@ const App = (props: AppProps) => {
         );
         setCycles(slicedCycles);
         const activeAccountKey = nimiPeriSync.getActiveAccountKey();
-        if (activeAccountKey) {
-          // Keep authenticated personal cycle edits strictly isolated from guest storage.
+        if (typeof activeAccountKey === "string") {
           await storage.account.setCycles(activeAccountKey, slicedCycles);
-        } else {
+        } else if (activeAccountKey === null) {
           await storage.set.cycles(slicedCycles);
         }
 
@@ -232,12 +231,11 @@ const App = (props: AppProps) => {
         setMaxNumberOfDisplayedCycles(nextMax);
 
         const activeAccountKey = nimiPeriSync.getActiveAccountKey();
-        if (activeAccountKey) {
-          // Never write account-restored private health records into shared guest storage.
+        if (typeof activeAccountKey === "string") {
           await storage.account
             .setCycles(activeAccountKey, sliced)
             .catch((err) => console.error(err));
-        } else {
+        } else if (activeAccountKey === null) {
           await storage.set.cycles(sliced).catch((err) => console.error(err));
           await storage.set
             .maxNumberOfDisplayedCycles(nextMax)
@@ -260,6 +258,7 @@ const App = (props: AppProps) => {
           const epoch = ++cyclesEpochRef.current;
           // Immediately clear any account-bound records from view before restoring
           // strictly untouched local guest storage.
+          latestStateRef.current.cycles = [];
           setCycles([]);
           const guestCycles = await storage.getUnsafe
             .cycles()
@@ -276,21 +275,14 @@ const App = (props: AppProps) => {
         if (event.switchedAccount) {
           // Cross-account switch: immediately wipe previous account records so
           // zero personal data ever appears in the next account's view.
-          const epoch = ++cyclesEpochRef.current;
+          cyclesEpochRef.current += 1;
+          latestStateRef.current.cycles = [];
           setCycles([]);
-          const nextAccountCycles = await storage.account
-            .getCycles(event.accountKey)
-            .catch(() => null);
-          if (
-            cyclesEpochRef.current === epoch &&
-            nimiPeriSync.getActiveAccountKey() === event.accountKey &&
-            nextAccountCycles !== null
-          ) {
-            setCycles(nextAccountCycles);
-          }
-          return;
         }
 
+        // A live signal can retain the React calendar over a reconnect, but
+        // cannot be used to open a saved calendar.
+        if (typeof event.accountKey !== "string") return;
         const epoch = cyclesEpochRef.current;
         const accountCycles = await storage.account
           .getCycles(event.accountKey)
@@ -332,7 +324,7 @@ const App = (props: AppProps) => {
     const initialEpoch = cyclesEpochRef.current;
     const activeAccountKey = nimiPeriSync.getActiveAccountKey();
 
-    if (activeAccountKey) {
+    if (typeof activeAccountKey === "string") {
       storage.account
         .getCycles(activeAccountKey)
         .then((accountCycles) => {
@@ -364,7 +356,7 @@ const App = (props: AppProps) => {
         .then((guestCycles) => {
           if (
             cyclesEpochRef.current === initialEpoch &&
-            nimiPeriSync.getActiveAccountKey() === null
+            nimiPeriSync.getActiveAccountKey() === activeAccountKey
           ) {
             setCycles(guestCycles);
           }

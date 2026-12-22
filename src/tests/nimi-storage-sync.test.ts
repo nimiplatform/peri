@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { NimiAppScope, NimiShellElement } from "@nimiplatform/app-shell";
 import type { Cycle } from "../data/ICycle";
-import { ACCOUNT_CYCLES_KEY_PREFIX, storage } from "../data/Storage";
+import { storage } from "../data/Storage";
 import {
   isWellnessSlotReady,
   NIMI_CONNECTION_REQUIRED_REASON_CODE,
@@ -11,7 +11,6 @@ import {
 import {
   classifyScopeLoss,
   isSnapshotRevoked,
-  NIMI_REVOCATION_REASON_CODES,
   NimiPeriSyncController,
   PERI_BACKUP_JSON_PATH,
   readPeriBackup,
@@ -40,17 +39,18 @@ function createInMemoryRuntimeStorage(): InMemoryStorageMock {
   const assetBlobs = new Map<string, { bytes: Uint8Array; sha256: string }>();
 
   const api = {
-    readJson: vi.fn(async (path: string) => {
+    readJson: vi.fn((path: string) => {
       if (!jsonDocs.has(path)) {
         const err = Object.assign(new Error("Entry not found"), {
           code: "not-found",
         });
-        throw err;
+        return Promise.reject(err);
       }
-      return { value: jsonDocs.get(path) };
+      return Promise.resolve({ value: jsonDocs.get(path) });
     }),
-    writeJson: vi.fn(async (path: string, value: unknown) => {
+    writeJson: vi.fn((path: string, value: unknown) => {
       jsonDocs.set(path, structuredClone(value));
+      return Promise.resolve();
     }),
     assets: {
       write: vi.fn(async (req: { relativePath: string; body: Uint8Array }) => {
@@ -64,16 +64,18 @@ function createInMemoryRuntimeStorage(): InMemoryStorageMock {
         assetBlobs.set(req.relativePath, { bytes: copy, sha256 });
         return { sha256, sizeBytes: copy.byteLength };
       }),
-      read: vi.fn(async (req: { relativePath: string }) => {
+      read: vi.fn((req: { relativePath: string }) => {
         const entry = assetBlobs.get(req.relativePath);
         if (!entry) {
-          throw Object.assign(new Error("Not found"), { code: "not-found" });
+          return Promise.reject(
+            Object.assign(new Error("Not found"), { code: "not-found" }),
+          );
         }
-        return {
+        return Promise.resolve({
           body: (async function* () {
-            yield entry.bytes;
+            yield Promise.resolve(entry.bytes);
           })(),
-        };
+        });
       }),
     },
   } as unknown as NimiAppScope["client"]["storage"];
@@ -428,7 +430,7 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
     expect(classifyScopeLoss({ retained: false })).toBe("sign-out-or-revoked");
   });
 
-  it("prefers stable webView.viewKey over connection-scoped scope.viewKey across transient reconnects", async () => {
+  it("prefers stable view.viewKey over connection-scoped scope.viewKey across transient reconnects", async () => {
     const store = createInMemoryRuntimeStorage();
     const { scope: scope1 } = createMockScope("connection-1", store.api);
     const { scope: scope2 } = createMockScope("connection-2", store.api);
@@ -440,6 +442,8 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
     const shell = createFakeShell(scope1);
     Object.defineProperty(shell, "snapshot", {
       value: {
+        webView: null,
+        pendingRevocation: false,
         identity: {
           status: "signed-in",
           user: { displayName: "Ada", handle: "@ada", accountId: "acct-ada" },
@@ -449,17 +453,15 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
         runtime: { status: "connected", scope: scope1 },
         busy: "none",
         issue: null,
-        pendingRevocation: false,
-        webView: { viewKey: "web-1-1", scope: scope1 },
+        revoked: false,
+        view: { viewKey: "web-1-1", scope: scope1 },
       },
       writable: true,
       configurable: true,
     });
 
     expect(resolveStableViewKey(shell.snapshot, scope1)).toBe("web-1-1");
-    expect(resolveAccountKey(shell.snapshot, "web-1-1")).toBe(
-      "account:acct-ada",
-    );
+    expect(resolveAccountKey(shell.snapshot)).toBe("account:acct-ada");
 
     const events: PeriSessionPartitionEvent[] = [];
     const controller = new NimiPeriSyncController();
@@ -484,7 +486,7 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
     const purgeSpy = vi.fn();
     const unsubPurge = onWellnessPurge(purgeSpy);
 
-    // Transient disconnect retains webView.viewKey
+    // Transient disconnect retains view.viewKey
     shell.dispatchEvent(
       new CustomEvent("nimi:scope-change", {
         detail: {
@@ -497,7 +499,7 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
     );
 
     // Reconnect yields a brand-new connection-scoped scope.viewKey ("connection-2"),
-    // while webView.viewKey stays stably "web-1-1" -> must NOT trigger account switch!
+    // while view.viewKey stays stably "web-1-1" -> must NOT trigger account switch!
     Object.defineProperty(shell, "scope", {
       value: scope2,
       writable: true,
@@ -507,7 +509,7 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
       value: {
         ...shell.snapshot,
         runtime: { status: "connected", scope: scope2 },
-        webView: { viewKey: "web-1-1", scope: scope2 },
+        view: { viewKey: "web-1-1", scope: scope2 },
       },
       writable: true,
       configurable: true,
@@ -568,12 +570,14 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
       new CustomEvent("nimi:state-change", {
         detail: {
           snapshot: {
+            webView: null,
+            pendingRevocation: false,
             identity: { status: "signed-out" },
             runtime: { status: "disconnected", reason: "signed-out" },
             busy: "none",
             issue: null,
-            pendingRevocation: false,
-            webView: null,
+            revoked: false,
+            view: null,
           },
         },
       }),
@@ -603,12 +607,14 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
       new CustomEvent("nimi:state-change", {
         detail: {
           snapshot: {
+            webView: null,
+            pendingRevocation: false,
             identity: { status: "signed-out" },
             runtime: { status: "disconnected", reason: "signed-out" },
             busy: "none",
             issue: null,
-            pendingRevocation: false,
-            webView: null,
+            revoked: false,
+            view: null,
           },
         },
       }),
@@ -630,8 +636,11 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
 
     // Seed guest storage + Account A isolated storage
     await storage.set.cycles([localCycle]);
-    await storage.account.setCycles("view-A", [backedUpCycle]);
-    expect(await storage.account.getCycles("view-A")).toEqual([backedUpCycle]);
+    await storage.account.setCycles("account:A", [backedUpCycle]);
+    await storage.account.setCycles("account:C", [localCycle]);
+    expect(await storage.account.getCycles("account:A")).toEqual([
+      backedUpCycle,
+    ]);
 
     const partitionEvents: PeriSessionPartitionEvent[] = [];
     const controller = new NimiPeriSyncController();
@@ -647,12 +656,18 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
     });
 
     const shell = createFakeShell(scopeA);
+    Object.defineProperty(shell, "snapshot", {
+      value: { identity: { status: "signed-in", user: { accountId: "A" } } },
+    });
     controller.attachShell(shell);
 
     const purgeSpy = vi.fn();
     const unsub = onWellnessPurge(purgeSpy);
 
     // Cross-account switch view-A -> view-B
+    Object.defineProperty(shell, "snapshot", {
+      value: { identity: { status: "signed-in", user: { accountId: "B" } } },
+    });
     shell.dispatchEvent(
       new CustomEvent("nimi:scope-change", {
         detail: {
@@ -666,27 +681,23 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
     unsub();
 
     await vi.waitFor(async () => {
-      expect(await storage.account.getCycles("view-A")).toBeNull();
+      expect(await storage.account.getCycles("account:A")).toBeNull();
     });
 
     expect(purgeSpy).toHaveBeenCalledTimes(1);
     expect(controller.getSnapshot().viewKey).toBe("view-B");
-    expect(controller.getSnapshot().accountKey).toBe("view-B");
+    expect(controller.getSnapshot().accountKey).toBe("account:B");
     expect(controller.getSnapshot().lastConfirmedAt).toBeNull();
     expect(controller.getSnapshot().remoteSummary).toBeNull();
     expect(partitionEvents).toContainEqual({
       kind: "account-connected",
-      accountKey: "view-B",
+      accountKey: "account:B",
       viewKey: "view-B",
       switchedAccount: true,
     });
     // Untouched guest local storage remains strictly separate and intact
     expect(await storage.getUnsafe.cycles()).toEqual([localCycle]);
-    for (let i = 0; i < window.localStorage.length; i += 1) {
-      expect(window.localStorage.key(i)).not.toContain(
-        ACCOUNT_CYCLES_KEY_PREFIX,
-      );
-    }
+    expect(await storage.account.getCycles("account:C")).toEqual([localCycle]);
   });
 
   it("uses isNimiStorageNotFoundError for Electron and gRPC not-found errors and rethrows other errors", async () => {
@@ -815,7 +826,7 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
     expect(readBack?.data.cycles[0].startDate).toBe(manyCycles[0].startDate);
   });
 
-  it("keeps Desktop (webView: null) consistent across nimi:scope-change + same-tick nimi:state-change and connection-1 -> connection-2 without comparing identity-1", async () => {
+  it("keeps Desktop (scope-backed view) consistent across nimi:scope-change + same-tick nimi:state-change and connection-1 -> connection-2 without comparing identity-1", async () => {
     const store = createInMemoryRuntimeStorage();
     const { scope: scope1 } = createMockScope("connection-1", store.api);
     const { scope: scope2 } = createMockScope("connection-2", store.api);
@@ -824,6 +835,8 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
     );
 
     const desktopSnapshot1 = {
+      webView: null,
+      pendingRevocation: false,
       identity: {
         status: "signed-in" as const,
         user: { displayName: "Ada", handle: "@ada", accountId: "acct-ada" },
@@ -833,8 +846,8 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
       runtime: { status: "connected" as const, scope: scope1 },
       busy: "none" as const,
       issue: null,
-      pendingRevocation: false,
-      webView: null,
+      revoked: false,
+      view: { viewKey: scope1.viewKey, scope: scope1 },
     };
 
     expect(resolveStableViewKey(desktopSnapshot1, scope1)).toBe("connection-1");
@@ -866,7 +879,7 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
     const purgeSpy = vi.fn();
     const unsubPurge = onWellnessPurge(purgeSpy);
 
-    // Desktop connect: nimi:scope-change + same-tick nimi:state-change (webView: null, identity.viewKey: "identity-1", scope.viewKey: "connection-1")
+    // Desktop connect: nimi:scope-change + same-tick nimi:state-change (view: null, identity.viewKey: "identity-1", scope.viewKey: "connection-1")
     Object.defineProperty(shell, "scope", {
       value: scope1,
       writable: true,
@@ -895,11 +908,11 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
     const confirmedAt = controller.getSnapshot().lastConfirmedAt;
     expect(confirmedAt).not.toBeNull();
 
-    // Same Desktop user refreshes connection-1 -> connection-2 (webView still null): must NOT false-trigger cross-account purge!
+    // Same Desktop user refreshes connection-1 -> connection-2 (view still null): must NOT false-trigger cross-account purge!
     const desktopSnapshot2 = {
       ...desktopSnapshot1,
       runtime: { status: "connected" as const, scope: scope2 },
-      webView: null,
+      view: { viewKey: scope2.viewKey, scope: scope2 },
     };
     Object.defineProperty(shell, "scope", {
       value: scope2,
@@ -940,7 +953,7 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
     ).toBe(false);
   });
 
-  it("checks snapshot.pendingRevocation and all 6 @nimiplatform/app-shell@0.27.0 revocation reason codes FIRST and clears revocation latch only on explicit signed-out", async () => {
+  it("checks snapshot.Shell revocation FIRST and clears revocation latch only on explicit signed-out", async () => {
     const allSixCodes = [
       "RUNTIME_CLIENT_SOURCE_PAUSED",
       "RUNTIME_CLIENT_NOT_ADMITTED",
@@ -950,17 +963,22 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
       "RUNTIME_CLIENT_SOURCE_CHANGED",
     ] as const;
 
-    expect(NIMI_REVOCATION_REASON_CODES.size).toBe(6);
     for (const code of allSixCodes) {
-      expect(NIMI_REVOCATION_REASON_CODES.has(code)).toBe(true);
       expect(
         isSnapshotRevoked({
-          identity: { status: "signed-in", user: null, viewKey: "identity-1", signal: new AbortController().signal },
+          webView: null,
+          pendingRevocation: false,
+          identity: {
+            status: "signed-in",
+            user: null,
+            viewKey: "identity-1",
+            signal: new AbortController().signal,
+          },
           runtime: { status: "disconnected" },
           busy: "none",
           issue: { area: "runtime", message: "Revoked", reasonCode: code },
-          pendingRevocation: false,
-          webView: null,
+          revoked: true,
+          view: null,
         }),
       ).toBe(true);
     }
@@ -981,6 +999,8 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
     const shell = createFakeShell(scope);
     Object.defineProperty(shell, "snapshot", {
       value: {
+        webView: null,
+        pendingRevocation: false,
         identity: {
           status: "signed-in",
           user: { displayName: "Ada", handle: "@ada", accountId: "acct-ada" },
@@ -990,15 +1010,15 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
         runtime: { status: "connected", scope },
         busy: "none",
         issue: null,
-        pendingRevocation: false,
-        webView: { viewKey: "web-1-1", scope },
+        revoked: false,
+        view: { viewKey: "web-1-1", scope },
       },
       writable: true,
       configurable: true,
     });
     controller.attachShell(shell);
 
-    // 1. Test every one of the 6 revocation reason codes + pendingRevocation via nimi:state-change
+    // 1. Test every one of the Shell revocation + revoked via nimi:state-change
     for (const code of allSixCodes) {
       await storage.account.setCycles("account:acct-ada", [backedUpCycle]);
       controller.handleScopeConnected(scope, "web-1-1", "account:acct-ada");
@@ -1011,12 +1031,18 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
         new CustomEvent("nimi:state-change", {
           detail: {
             snapshot: {
+              webView: null,
+              pendingRevocation: false,
               identity: { status: "signed-out" },
               runtime: { status: "disconnected" },
               busy: "none",
-              issue: { area: "runtime", message: "Access revoked", reasonCode: code },
-              pendingRevocation: false,
-              webView: null,
+              issue: {
+                area: "runtime",
+                message: "Access revoked",
+                reasonCode: code,
+              },
+              revoked: true,
+              view: null,
             },
           },
         }),
@@ -1030,7 +1056,7 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
       expect(await storage.account.getCycles("account:acct-ada")).toBeNull();
     }
 
-    // 2. Test pendingRevocation: true (with identity signed-out AND signed-in) keeps revoked latched
+    // 2. Test revoked: true (with identity signed-out AND signed-in) keeps revoked latched
     await storage.account.setCycles("account:acct-ada", [backedUpCycle]);
     controller.handleScopeConnected(scope, "web-1-1", "account:acct-ada");
     shell.dispatchEvent(
@@ -1038,17 +1064,19 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
         detail: { reasonCode: "RUNTIME_CLIENT_SOURCE_PAUSED" },
       }),
     );
-    // Same-tick nimi:state-change with pendingRevocation: true + signed-out must NOT clear revoked!
+    // Same-tick nimi:state-change with revoked: true + signed-out must NOT clear revoked!
     shell.dispatchEvent(
       new CustomEvent("nimi:state-change", {
         detail: {
           snapshot: {
+            webView: null,
+            pendingRevocation: false,
             identity: { status: "signed-out" },
             runtime: { status: "disconnected" },
             busy: "none",
             issue: null,
-            pendingRevocation: true,
-            webView: null,
+            revoked: true,
+            view: null,
           },
         },
       }),
@@ -1062,30 +1090,34 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
       new CustomEvent("nimi:state-change", {
         detail: {
           snapshot: {
+            webView: null,
+            pendingRevocation: false,
             identity: { status: "signed-out" },
             runtime: { status: "disconnected" },
             busy: "none",
             issue: null,
-            pendingRevocation: false,
-            webView: null,
+            revoked: false,
+            view: null,
           },
         },
       }),
     );
     expect(controller.getSnapshot().revoked).toBe(true);
 
-    // 3. Explicit nimi:state-change-only signed-out (runtime.reason === 'signed-out', pendingRevocation: false, issue: null)
+    // 3. Explicit nimi:state-change-only signed-out (runtime.reason === 'signed-out', revoked: false, issue: null)
     // clears revocation latch AND private state!
     shell.dispatchEvent(
       new CustomEvent("nimi:state-change", {
         detail: {
           snapshot: {
+            webView: null,
+            pendingRevocation: false,
             identity: { status: "signed-out" },
             runtime: { status: "disconnected", reason: "signed-out" },
             busy: "none",
             issue: null,
-            pendingRevocation: false,
-            webView: null,
+            revoked: false,
+            view: null,
           },
         },
       }),
@@ -1118,6 +1150,8 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
     const shell = createFakeShell(scope);
     Object.defineProperty(shell, "snapshot", {
       value: {
+        webView: null,
+        pendingRevocation: false,
         identity: {
           status: "signed-in",
           user: { displayName: "Ada", handle: "@ada", accountId: "acct-ada" },
@@ -1127,8 +1161,8 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
         runtime: { status: "connected", scope },
         busy: "none",
         issue: null,
-        pendingRevocation: false,
-        webView: { viewKey: "web-1-1", scope },
+        revoked: false,
+        view: { viewKey: "web-1-1", scope },
       },
       writable: true,
       configurable: true,
@@ -1139,7 +1173,7 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
     const purgeSpy = vi.fn();
     const unsub = onWellnessPurge(purgeSpy);
 
-    // Exact @nimiplatform/app-shell@0.27.0 manual-disconnect event sequence:
+    // Exact @nimiplatform/app-shell@0.28.0 manual-disconnect event sequence:
     // 1. nimi:scope-change(manual-disconnect)
     // 2. nimi:disconnected({ manual: true, retained: false })
     // 3. nimi:state-change(signed-in, runtime.reason: manual-disconnect)
@@ -1162,17 +1196,23 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
       new CustomEvent("nimi:state-change", {
         detail: {
           snapshot: {
+            webView: null,
+            pendingRevocation: false,
             identity: {
               status: "signed-in",
-              user: { displayName: "Ada", handle: "@ada", accountId: "acct-ada" },
+              user: {
+                displayName: "Ada",
+                handle: "@ada",
+                accountId: "acct-ada",
+              },
               viewKey: "identity-1",
               signal: new AbortController().signal,
             },
             runtime: { status: "disconnected", reason: "manual-disconnect" },
             busy: "none",
             issue: null,
-            pendingRevocation: false,
-            webView: null,
+            revoked: false,
+            view: null,
           },
         },
       }),
@@ -1190,12 +1230,14 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
       new CustomEvent("nimi:state-change", {
         detail: {
           snapshot: {
+            webView: null,
+            pendingRevocation: false,
             identity: { status: "signed-out" },
             runtime: { status: "disconnected", reason: "signed-out" },
             busy: "none",
             issue: null,
-            pendingRevocation: false,
-            webView: null,
+            revoked: false,
+            view: null,
           },
         },
       }),

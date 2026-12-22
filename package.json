@@ -1,7 +1,7 @@
 {
   "name": "peri",
   "description": "The Period Tracker App",
-  "version": "2.6.7",
+  "version": "2.6.8",
   "license": "MIT",
   "type": "module",
   "author": {
@@ -71,8 +71,8 @@
     "semver": "^7.6.2",
     "typescript": "^5.7.3",
     "vite": "^6.4.6",
-    "@nimiplatform/sdk": "^0.27.0",
-    "@nimiplatform/app-shell": "^0.27.0"
+    "@nimiplatform/sdk": "^0.27.1",
+    "@nimiplatform/app-shell": "^0.28.0"
   },
   "devDependencies": {
     "@capacitor/cli": "^7.0.0",
@@ -83,7 +83,7 @@
     "gh-pages": "^5.0.0",
     "vite-plugin-pwa": "^0.21.1",
     "vitest": "^2.1.8",
-    "@nimiplatform/app-tools": "^0.18.0",
+    "@nimiplatform/app-tools": "^0.18.1",
     "@nimiplatform/nimi-coding": "^0.7.1"
   },
   "private": true,

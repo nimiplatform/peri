@@ -68,58 +68,10 @@ function createStorageGetterOld<Key extends StorageKey>(
 
 export const ACCOUNT_CYCLES_KEY_PREFIX = "nimi_account_cycles:";
 
-const trackedAccountStorageKeys = new Set<string>();
+export type StoredAccountKey = `account:${string}`;
 
-function accountCyclesStorageKey(accountKey: string): string {
+function accountCyclesStorageKey(accountKey: StoredAccountKey): string {
   return `${ACCOUNT_CYCLES_KEY_PREFIX}${accountKey}`;
-}
-
-async function clearAllAccountCyclesStorage(): Promise<void> {
-  const keysToRemove = new Set<string>(trackedAccountStorageKeys);
-  trackedAccountStorageKeys.clear();
-
-  // Synchronously wipe any account-scoped entries from window.localStorage FIRST
-  // so sign-out, revocation, and account-switch reloads never leave a microtask
-  // window where personal health records remain readable on Web/Desktop.
-  if (typeof window !== "undefined" && window.localStorage) {
-    try {
-      const localKeys: string[] = [];
-      for (let i = 0; i < window.localStorage.length; i += 1) {
-        const key = window.localStorage.key(i);
-        if (key && key.includes(ACCOUNT_CYCLES_KEY_PREFIX)) {
-          localKeys.push(key);
-        }
-      }
-      for (const key of localKeys) {
-        window.localStorage.removeItem(key);
-      }
-    } catch {
-      // Ignore storage access errors in restricted environments.
-    }
-  }
-
-  if (typeof Preferences.keys === "function") {
-    try {
-      const { keys } = await Preferences.keys();
-      for (const key of keys) {
-        if (key.startsWith(ACCOUNT_CYCLES_KEY_PREFIX)) {
-          keysToRemove.add(key);
-        }
-      }
-    } catch {
-      // Ignore storage enumeration errors in restricted environments.
-    }
-  }
-
-  if (typeof Preferences.remove === "function") {
-    for (const key of keysToRemove) {
-      try {
-        await Preferences.remove({ key });
-      } catch {
-        // Best-effort cleanup during sign-out/revocation/account-switch.
-      }
-    }
-  }
 }
 
 export const storage = {
@@ -245,7 +197,7 @@ export const storage = {
     },
   },
   account: {
-    getCycles: async (accountKey: string): Promise<Cycle[] | null> => {
+    getCycles: async (accountKey: StoredAccountKey): Promise<Cycle[] | null> => {
       const key = accountCyclesStorageKey(accountKey);
       const { value } = await Preferences.get({ key });
       if (!value) {
@@ -254,24 +206,19 @@ export const storage = {
       return JSON.parse(value) as StorageValueType<StorageKey.Cycles>;
     },
     setCycles: async (
-      accountKey: string,
+      accountKey: StoredAccountKey,
       value: StorageValueType<StorageKey.Cycles>,
     ): Promise<void> => {
       const key = accountCyclesStorageKey(accountKey);
-      trackedAccountStorageKeys.add(key);
       await Preferences.set({
         key,
         value: JSON.stringify(value),
       });
     },
-    removeCycles: async (accountKey: string): Promise<void> => {
+    removeCycles: async (accountKey: StoredAccountKey): Promise<void> => {
       const key = accountCyclesStorageKey(accountKey);
-      trackedAccountStorageKeys.delete(key);
-      if (typeof Preferences.remove === "function") {
-        await Preferences.remove({ key });
-      }
+      await Preferences.remove({ key });
     },
-    clearAll: clearAllAccountCyclesStorage,
   },
   old: {
     set: {

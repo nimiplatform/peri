@@ -57,6 +57,13 @@ export function NimiBackupSection({ variant }: NimiBackupSectionProps) {
 
   if (!sync.nimiMode) return null;
 
+  const temporaryNotice =
+    sync.accountKey !== null && typeof sync.accountKey !== "string"
+      ? zh
+        ? "无法确认账号，本次编辑和恢复的周期记录只在当前会话中保留。请在关闭前备份到 Nimi PC。"
+        : "Peri can’t identify your account. Edits and restored cycles last only for this session. Back up to Nimi PC before closing."
+      : null;
+
   const lastBackupMeta = formatLastBackupMeta(
     sync.lastConfirmedAt,
     sync.remoteSummary?.cycleCount ?? null,
@@ -126,9 +133,9 @@ export function NimiBackupSection({ variant }: NimiBackupSectionProps) {
             className="nimi-backup-disclosure"
             data-testid="nimi-local-storage-disclosure-menu"
           >
-            {zh
+            {temporaryNotice ?? (zh
               ? "本地周期记录默认仅存于本设备，仅在你主动操作时备份或恢复到 Nimi PC。"
-              : "Cycle logs stay in local storage on this device and are only backed up or restored when you choose."}
+              : "Cycle logs stay in local storage on this device and are only backed up or restored when you choose.")}
           </p>
           {lastBackupMeta && (
             <p
@@ -212,9 +219,9 @@ export function NimiBackupSection({ variant }: NimiBackupSectionProps) {
         className="nimi-backup-disclosure"
         data-testid="nimi-local-storage-disclosure-card"
       >
-        {zh
+        {temporaryNotice ?? (zh
           ? "你的周期记录默认仅保存在当前设备本地存储中，除非你主动备份到 Nimi PC，否则不会上传。退出登录或切换账号时会立即隔离并清除私密账号记录。"
-          : "Your cycle logs stay in local storage on this device and are never uploaded unless you explicitly back up to your Nimi PC. Signing out or switching accounts immediately isolates and clears private account records."}
+          : "Your cycle logs stay in local storage on this device and are never uploaded unless you explicitly back up to your Nimi PC. Signing out or switching accounts immediately isolates and clears private account records.")}
       </p>
       {lastBackupMeta && (
         <p

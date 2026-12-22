@@ -13,7 +13,6 @@
   ],
   "parser": "@typescript-eslint/parser",
   "parserOptions": {
-    "tsconfigRootDir": "./",
     "project": "./tsconfig.json",
     "ecmaFeatures": {
       "jsx": true
