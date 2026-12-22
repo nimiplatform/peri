@@ -4,7 +4,8 @@
   padding: 10px 16px 14px;
 }
 
-.nimi-backup-meta {
+.nimi-backup-meta,
+.nimi-backup-disclosure {
   font-size: 12px;
   line-height: 1.45;
   margin: 0 0 10px;
@@ -46,7 +47,9 @@
   border: 1px solid var(--ion-color-dark-basic);
   background: transparent;
   color: var(--ion-color-dark-basic);
-  transition: opacity 0.15s ease, background-color 0.15s ease;
+  transition:
+    opacity 0.15s ease,
+    background-color 0.15s ease;
 }
 
 .dark .nimi-backup-btn {

@@ -14,6 +14,8 @@
     "dev:renderer": "vite --host 127.0.0.1 --port 4411 --strictPort",
     "build": "tsc --noEmit && vite build",
     "build:web": "tsc --noEmit && vite build --mode web",
+    "build:web:release": "node scripts/build-web-release.mjs",
+    "typecheck": "tsc --noEmit",
     "preview": "vite preview",
     "test": "vitest run --silent",
     "test:app": "vitest run --silent",
@@ -69,8 +71,8 @@
     "semver": "^7.6.2",
     "typescript": "^5.7.3",
     "vite": "^6.4.6",
-    "@nimiplatform/sdk": "^0.26.0",
-    "@nimiplatform/app-shell": "^0.26.0"
+    "@nimiplatform/sdk": "^0.27.0",
+    "@nimiplatform/app-shell": "^0.27.0"
   },
   "devDependencies": {
     "@capacitor/cli": "^7.0.0",
@@ -81,7 +83,7 @@
     "gh-pages": "^5.0.0",
     "vite-plugin-pwa": "^0.21.1",
     "vitest": "^2.1.8",
-    "@nimiplatform/app-tools": "^0.17.0",
+    "@nimiplatform/app-tools": "^0.18.0",
     "@nimiplatform/nimi-coding": "^0.7.1"
   },
   "private": true,

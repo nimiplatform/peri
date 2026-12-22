@@ -62,6 +62,7 @@ const TabWellness = () => {
       setOutputText("");
       setPersonalNote("");
       setErrorText(null);
+      setCopied(false);
     });
   }, []);
 
@@ -89,10 +90,15 @@ const TabWellness = () => {
       personalNote,
       signal: controller.signal,
       onDelta: (_delta, fullText) => {
-        setOutputText(fullText);
+        if (!controller.signal.aborted && abortRef.current === controller) {
+          setOutputText(fullText);
+        }
       },
     });
 
+    if (controller.signal.aborted || abortRef.current !== controller) {
+      return;
+    }
     setStreaming(false);
     if (result.status === "connection-required") {
       // Nimi Center handles connection / local_only slot guidance contextually — stay silent.

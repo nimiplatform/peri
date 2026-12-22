@@ -21,6 +21,7 @@ import {
 import { CyclesContext, ThemeContext } from "../state/Context";
 import { getNewCyclesHistory } from "../state/CalculationLogics";
 import { getCurrentTranslation } from "../utils/translation";
+import { isZhLocale } from "../nimi/env";
 
 interface PropsWelcomeModal {
   isOpen: boolean;
@@ -34,6 +35,7 @@ const Welcome = (props: PropsWelcomeModal) => {
   const theme = useContext(ThemeContext).theme;
 
   const { t } = useTranslation();
+  const zh = isZhLocale();
 
   return (
     <IonModal
@@ -76,6 +78,18 @@ const Welcome = (props: PropsWelcomeModal) => {
               }}
             >
               {t("last period")}
+            </p>
+            <p
+              style={{
+                fontSize: "12px",
+                color: "var(--ion-color-medium)",
+                marginTop: "8px",
+              }}
+              data-testid="welcome-local-storage-disclosure"
+            >
+              {zh
+                ? "周期记录默认仅保存在当前设备本地存储中，不会自动上传。"
+                : "Cycle logs stay stored locally on this device and are never uploaded automatically."}
             </p>
           </IonLabel>
         </div>

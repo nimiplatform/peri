@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { NimiAppScope, NimiShellElement } from "@nimiplatform/app-shell";
 import type { Cycle } from "../data/ICycle";
+import { ACCOUNT_CYCLES_KEY_PREFIX, storage } from "../data/Storage";
 import {
   isWellnessSlotReady,
   NIMI_CONNECTION_REQUIRED_REASON_CODE,
@@ -9,12 +10,17 @@ import {
 } from "../nimi/env";
 import {
   classifyScopeLoss,
+  isSnapshotRevoked,
+  NIMI_REVOCATION_REASON_CODES,
   NimiPeriSyncController,
   PERI_BACKUP_JSON_PATH,
   readPeriBackup,
+  resolveAccountKey,
+  resolveStableViewKey,
   writePeriBackup,
   type PeriBackupData,
   type PeriBackupPayload,
+  type PeriSessionPartitionEvent,
 } from "../nimi/storage-sync";
 import {
   abortAllNimiWellnessStreams,
@@ -47,19 +53,17 @@ function createInMemoryRuntimeStorage(): InMemoryStorageMock {
       jsonDocs.set(path, structuredClone(value));
     }),
     assets: {
-      write: vi.fn(
-        async (req: { relativePath: string; body: Uint8Array }) => {
-          const copy = new Uint8Array(req.body.byteLength);
-          copy.set(req.body);
-          const digest = await crypto.subtle.digest("SHA-256", copy.buffer);
-          const hex = [...new Uint8Array(digest)]
-            .map((b) => b.toString(16).padStart(2, "0"))
-            .join("");
-          const sha256 = `sha256:${hex}`;
-          assetBlobs.set(req.relativePath, { bytes: copy, sha256 });
-          return { sha256, sizeBytes: copy.byteLength };
-        },
-      ),
+      write: vi.fn(async (req: { relativePath: string; body: Uint8Array }) => {
+        const copy = new Uint8Array(req.body.byteLength);
+        copy.set(req.body);
+        const digest = await crypto.subtle.digest("SHA-256", copy.buffer);
+        const hex = [...new Uint8Array(digest)]
+          .map((b) => b.toString(16).padStart(2, "0"))
+          .join("");
+        const sha256 = `sha256:${hex}`;
+        assetBlobs.set(req.relativePath, { bytes: copy, sha256 });
+        return { sha256, sizeBytes: copy.byteLength };
+      }),
       read: vi.fn(async (req: { relativePath: string }) => {
         const entry = assetBlobs.get(req.relativePath);
         if (!entry) {
@@ -248,7 +252,11 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
         await waitGate;
       },
     });
-    const { scope } = createMockScope("acct-transient", store.api, streamTurnSpy);
+    const { scope } = createMockScope(
+      "acct-transient",
+      store.api,
+      streamTurnSpy,
+    );
     setRequireRuntimeOverride(
       vi.fn().mockResolvedValue({ ok: true, scope, prompted: false }),
     );
@@ -411,7 +419,274 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
     expect(classifyScopeLoss({ retained: false, reason: "revoked" })).toBe(
       "sign-out-or-revoked",
     );
+    expect(
+      classifyScopeLoss({ retained: false, reason: "session-changed" }),
+    ).toBe("sign-out-or-revoked");
+    expect(classifyScopeLoss({ reason: "session-changed" })).toBe(
+      "sign-out-or-revoked",
+    );
     expect(classifyScopeLoss({ retained: false })).toBe("sign-out-or-revoked");
+  });
+
+  it("prefers stable webView.viewKey over connection-scoped scope.viewKey across transient reconnects", async () => {
+    const store = createInMemoryRuntimeStorage();
+    const { scope: scope1 } = createMockScope("connection-1", store.api);
+    const { scope: scope2 } = createMockScope("connection-2", store.api);
+
+    setRequireRuntimeOverride(
+      vi.fn().mockResolvedValue({ ok: true, scope: scope1 }),
+    );
+
+    const shell = createFakeShell(scope1);
+    Object.defineProperty(shell, "snapshot", {
+      value: {
+        identity: {
+          status: "signed-in",
+          user: { displayName: "Ada", handle: "@ada", accountId: "acct-ada" },
+          viewKey: "identity-1",
+          signal: new AbortController().signal,
+        },
+        runtime: { status: "connected", scope: scope1 },
+        busy: "none",
+        issue: null,
+        pendingRevocation: false,
+        webView: { viewKey: "web-1-1", scope: scope1 },
+      },
+      writable: true,
+      configurable: true,
+    });
+
+    expect(resolveStableViewKey(shell.snapshot, scope1)).toBe("web-1-1");
+    expect(resolveAccountKey(shell.snapshot, "web-1-1")).toBe(
+      "account:acct-ada",
+    );
+
+    const events: PeriSessionPartitionEvent[] = [];
+    const controller = new NimiPeriSyncController();
+    controller.bindAppBridge({
+      getState: () => ({
+        cycles: [localCycle],
+        maxNumberOfDisplayedCycles: 6,
+      }),
+      applyState: vi.fn(),
+      onSessionPartitionChange: (ev) => {
+        events.push(ev);
+      },
+    });
+    controller.attachShell(shell);
+
+    expect(controller.getSnapshot().viewKey).toBe("web-1-1");
+    expect(controller.getSnapshot().accountKey).toBe("account:acct-ada");
+    expect(await controller.backupToNimiPc()).toBe("backed-up");
+    const confirmedAt = controller.getSnapshot().lastConfirmedAt;
+    expect(confirmedAt).not.toBeNull();
+
+    const purgeSpy = vi.fn();
+    const unsubPurge = onWellnessPurge(purgeSpy);
+
+    // Transient disconnect retains webView.viewKey
+    shell.dispatchEvent(
+      new CustomEvent("nimi:scope-change", {
+        detail: {
+          scope: null,
+          viewKey: "web-1-1",
+          retained: true,
+          reason: "transient-disconnect",
+        },
+      }),
+    );
+
+    // Reconnect yields a brand-new connection-scoped scope.viewKey ("connection-2"),
+    // while webView.viewKey stays stably "web-1-1" -> must NOT trigger account switch!
+    Object.defineProperty(shell, "scope", {
+      value: scope2,
+      writable: true,
+      configurable: true,
+    });
+    Object.defineProperty(shell, "snapshot", {
+      value: {
+        ...shell.snapshot,
+        runtime: { status: "connected", scope: scope2 },
+        webView: { viewKey: "web-1-1", scope: scope2 },
+      },
+      writable: true,
+      configurable: true,
+    });
+    shell.dispatchEvent(
+      new CustomEvent("nimi:scope-change", {
+        detail: {
+          scope: scope2,
+          viewKey: "web-1-1",
+          retained: true,
+          reason: "connected",
+        },
+      }),
+    );
+    unsubPurge();
+
+    expect(purgeSpy).not.toHaveBeenCalled();
+    expect(controller.getSnapshot().connected).toBe(true);
+    expect(controller.getSnapshot().viewKey).toBe("web-1-1");
+    expect(controller.getSnapshot().lastConfirmedAt).toBe(confirmedAt);
+    expect(
+      events.some(
+        (ev) => ev.kind === "account-connected" && ev.switchedAccount,
+      ),
+    ).toBe(false);
+  });
+
+  it("clears revocation state on explicit signed-out and handles manual-disconnect followed by signed-out", async () => {
+    const store = createInMemoryRuntimeStorage();
+    const { scope } = createMockScope("acct-revoke-signout", store.api);
+    setRequireRuntimeOverride(vi.fn().mockResolvedValue({ ok: true, scope }));
+
+    const partitionEvents: PeriSessionPartitionEvent[] = [];
+    const controller = new NimiPeriSyncController();
+    controller.bindAppBridge({
+      getState: () => ({
+        cycles: [localCycle],
+        maxNumberOfDisplayedCycles: 6,
+      }),
+      applyState: vi.fn(),
+      onSessionPartitionChange: (ev) => {
+        partitionEvents.push(ev);
+      },
+    });
+
+    const shell = createFakeShell(scope);
+    controller.attachShell(shell);
+    expect(await controller.backupToNimiPc()).toBe("backed-up");
+
+    // 1. Revocation sets revoked flag & clears account state
+    shell.dispatchEvent(new CustomEvent("nimi:revoked"));
+    expect(controller.getSnapshot().revoked).toBe(true);
+    expect(controller.getSnapshot().accountKey).toBeNull();
+    expect(controller.getSnapshot().viewKey).toBeNull();
+
+    // 2. Explicit signed-out via nimi:state-change clears revoked cleanly
+    shell.dispatchEvent(
+      new CustomEvent("nimi:state-change", {
+        detail: {
+          snapshot: {
+            identity: { status: "signed-out" },
+            runtime: { status: "disconnected", reason: "signed-out" },
+            busy: "none",
+            issue: null,
+            pendingRevocation: false,
+            webView: null,
+          },
+        },
+      }),
+    );
+    expect(controller.getSnapshot().revoked).toBe(false);
+    expect(controller.getSnapshot().accountLabel).toBeNull();
+    expect(controller.getSnapshot().lastError).toBeNull();
+
+    // 3. Reconnect -> manual-disconnect -> signed-out via nimi:state-change still clears accountLabel & purges cleanly
+    controller.handleScopeConnected(scope, "acct-revoke-signout");
+    const purgeSpy = vi.fn();
+    const unsub = onWellnessPurge(purgeSpy);
+    shell.dispatchEvent(
+      new CustomEvent("nimi:scope-change", {
+        detail: {
+          scope: null,
+          viewKey: null,
+          retained: false,
+          reason: "manual-disconnect",
+        },
+      }),
+    );
+    expect(purgeSpy).toHaveBeenCalledTimes(1);
+    expect(controller.getSnapshot().accountKey).toBeNull();
+
+    shell.dispatchEvent(
+      new CustomEvent("nimi:state-change", {
+        detail: {
+          snapshot: {
+            identity: { status: "signed-out" },
+            runtime: { status: "disconnected", reason: "signed-out" },
+            busy: "none",
+            issue: null,
+            pendingRevocation: false,
+            webView: null,
+          },
+        },
+      }),
+    );
+    unsub();
+
+    expect(controller.getSnapshot().accountLabel).toBeNull();
+    expect(controller.getSnapshot().revoked).toBe(false);
+    expect(partitionEvents.some((ev) => ev.kind === "account-cleared")).toBe(
+      true,
+    );
+  });
+
+  it("purges account-scoped storage and isolates cross-account viewKey transitions", async () => {
+    const storeA = createInMemoryRuntimeStorage();
+    const storeB = createInMemoryRuntimeStorage();
+    const { scope: scopeA } = createMockScope("view-A", storeA.api);
+    const { scope: scopeB } = createMockScope("view-B", storeB.api);
+
+    // Seed guest storage + Account A isolated storage
+    await storage.set.cycles([localCycle]);
+    await storage.account.setCycles("view-A", [backedUpCycle]);
+    expect(await storage.account.getCycles("view-A")).toEqual([backedUpCycle]);
+
+    const partitionEvents: PeriSessionPartitionEvent[] = [];
+    const controller = new NimiPeriSyncController();
+    controller.bindAppBridge({
+      getState: () => ({
+        cycles: [backedUpCycle],
+        maxNumberOfDisplayedCycles: 6,
+      }),
+      applyState: vi.fn(),
+      onSessionPartitionChange: (ev) => {
+        partitionEvents.push(ev);
+      },
+    });
+
+    const shell = createFakeShell(scopeA);
+    controller.attachShell(shell);
+
+    const purgeSpy = vi.fn();
+    const unsub = onWellnessPurge(purgeSpy);
+
+    // Cross-account switch view-A -> view-B
+    shell.dispatchEvent(
+      new CustomEvent("nimi:scope-change", {
+        detail: {
+          scope: scopeB,
+          viewKey: "view-B",
+          retained: false,
+          reason: "connected",
+        },
+      }),
+    );
+    unsub();
+
+    await vi.waitFor(async () => {
+      expect(await storage.account.getCycles("view-A")).toBeNull();
+    });
+
+    expect(purgeSpy).toHaveBeenCalledTimes(1);
+    expect(controller.getSnapshot().viewKey).toBe("view-B");
+    expect(controller.getSnapshot().accountKey).toBe("view-B");
+    expect(controller.getSnapshot().lastConfirmedAt).toBeNull();
+    expect(controller.getSnapshot().remoteSummary).toBeNull();
+    expect(partitionEvents).toContainEqual({
+      kind: "account-connected",
+      accountKey: "view-B",
+      viewKey: "view-B",
+      switchedAccount: true,
+    });
+    // Untouched guest local storage remains strictly separate and intact
+    expect(await storage.getUnsafe.cycles()).toEqual([localCycle]);
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      expect(window.localStorage.key(i)).not.toContain(
+        ACCOUNT_CYCLES_KEY_PREFIX,
+      );
+    }
   });
 
   it("uses isNimiStorageNotFoundError for Electron and gRPC not-found errors and rethrows other errors", async () => {
@@ -525,7 +800,10 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
       revision: 3,
       updatedAt: "2026-04-03T12:00:00.000Z",
       clientId: "test-client",
-      summary: { cycleCount: manyCycles.length, maxNumberOfDisplayedCycles: 24 },
+      summary: {
+        cycleCount: manyCycles.length,
+        maxNumberOfDisplayedCycles: 24,
+      },
       data: { cycles: manyCycles, maxNumberOfDisplayedCycles: 24 },
     };
 
@@ -535,5 +813,401 @@ describe("Peri Nimi PC Private Health Backup & v2 Scope Lifecycle", () => {
     const readBack = await readPeriBackup(store.api);
     expect(readBack?.summary.cycleCount).toBe(3500);
     expect(readBack?.data.cycles[0].startDate).toBe(manyCycles[0].startDate);
+  });
+
+  it("keeps Desktop (webView: null) consistent across nimi:scope-change + same-tick nimi:state-change and connection-1 -> connection-2 without comparing identity-1", async () => {
+    const store = createInMemoryRuntimeStorage();
+    const { scope: scope1 } = createMockScope("connection-1", store.api);
+    const { scope: scope2 } = createMockScope("connection-2", store.api);
+    setRequireRuntimeOverride(
+      vi.fn().mockResolvedValue({ ok: true, scope: scope1 }),
+    );
+
+    const desktopSnapshot1 = {
+      identity: {
+        status: "signed-in" as const,
+        user: { displayName: "Ada", handle: "@ada", accountId: "acct-ada" },
+        viewKey: "identity-1",
+        signal: new AbortController().signal,
+      },
+      runtime: { status: "connected" as const, scope: scope1 },
+      busy: "none" as const,
+      issue: null,
+      pendingRevocation: false,
+      webView: null,
+    };
+
+    expect(resolveStableViewKey(desktopSnapshot1, scope1)).toBe("connection-1");
+    expect(resolveStableViewKey(desktopSnapshot1, scope1, "connection-1")).toBe(
+      "connection-1",
+    );
+
+    const shell = createFakeShell(null);
+    Object.defineProperty(shell, "snapshot", {
+      value: desktopSnapshot1,
+      writable: true,
+      configurable: true,
+    });
+
+    const partitionEvents: PeriSessionPartitionEvent[] = [];
+    const controller = new NimiPeriSyncController();
+    controller.bindAppBridge({
+      getState: () => ({
+        cycles: [localCycle],
+        maxNumberOfDisplayedCycles: 6,
+      }),
+      applyState: vi.fn(),
+      onSessionPartitionChange: (ev) => {
+        partitionEvents.push(ev);
+      },
+    });
+    controller.attachShell(shell);
+
+    const purgeSpy = vi.fn();
+    const unsubPurge = onWellnessPurge(purgeSpy);
+
+    // Desktop connect: nimi:scope-change + same-tick nimi:state-change (webView: null, identity.viewKey: "identity-1", scope.viewKey: "connection-1")
+    Object.defineProperty(shell, "scope", {
+      value: scope1,
+      writable: true,
+      configurable: true,
+    });
+    shell.dispatchEvent(
+      new CustomEvent("nimi:scope-change", {
+        detail: {
+          scope: scope1,
+          viewKey: "connection-1",
+          retained: false,
+          reason: "connected",
+        },
+      }),
+    );
+    shell.dispatchEvent(
+      new CustomEvent("nimi:state-change", {
+        detail: { snapshot: desktopSnapshot1 },
+      }),
+    );
+
+    expect(controller.getSnapshot().connected).toBe(true);
+    expect(controller.getSnapshot().viewKey).toBe("connection-1");
+    expect(controller.getSnapshot().accountKey).toBe("account:acct-ada");
+    expect(await controller.backupToNimiPc()).toBe("backed-up");
+    const confirmedAt = controller.getSnapshot().lastConfirmedAt;
+    expect(confirmedAt).not.toBeNull();
+
+    // Same Desktop user refreshes connection-1 -> connection-2 (webView still null): must NOT false-trigger cross-account purge!
+    const desktopSnapshot2 = {
+      ...desktopSnapshot1,
+      runtime: { status: "connected" as const, scope: scope2 },
+      webView: null,
+    };
+    Object.defineProperty(shell, "scope", {
+      value: scope2,
+      writable: true,
+      configurable: true,
+    });
+    Object.defineProperty(shell, "snapshot", {
+      value: desktopSnapshot2,
+      writable: true,
+      configurable: true,
+    });
+    shell.dispatchEvent(
+      new CustomEvent("nimi:scope-change", {
+        detail: {
+          scope: scope2,
+          viewKey: "connection-2",
+          retained: false,
+          reason: "connected",
+        },
+      }),
+    );
+    shell.dispatchEvent(
+      new CustomEvent("nimi:state-change", {
+        detail: { snapshot: desktopSnapshot2 },
+      }),
+    );
+    unsubPurge();
+
+    expect(purgeSpy).not.toHaveBeenCalled();
+    expect(controller.getSnapshot().connected).toBe(true);
+    expect(controller.getSnapshot().viewKey).toBe("connection-2");
+    expect(controller.getSnapshot().accountKey).toBe("account:acct-ada");
+    expect(controller.getSnapshot().lastConfirmedAt).toBe(confirmedAt);
+    expect(
+      partitionEvents.some(
+        (ev) => ev.kind === "account-connected" && ev.switchedAccount,
+      ),
+    ).toBe(false);
+  });
+
+  it("checks snapshot.pendingRevocation and all 6 @nimiplatform/app-shell@0.27.0 revocation reason codes FIRST and clears revocation latch only on explicit signed-out", async () => {
+    const allSixCodes = [
+      "RUNTIME_CLIENT_SOURCE_PAUSED",
+      "RUNTIME_CLIENT_NOT_ADMITTED",
+      "SOURCE_NOT_ALLOWED",
+      "RUNTIME_CLIENT_CONTEXT_INVALID",
+      "PRIMARY_RUNTIME_BINDING_CHANGED",
+      "RUNTIME_CLIENT_SOURCE_CHANGED",
+    ] as const;
+
+    expect(NIMI_REVOCATION_REASON_CODES.size).toBe(6);
+    for (const code of allSixCodes) {
+      expect(NIMI_REVOCATION_REASON_CODES.has(code)).toBe(true);
+      expect(
+        isSnapshotRevoked({
+          identity: { status: "signed-in", user: null, viewKey: "identity-1", signal: new AbortController().signal },
+          runtime: { status: "disconnected" },
+          busy: "none",
+          issue: { area: "runtime", message: "Revoked", reasonCode: code },
+          pendingRevocation: false,
+          webView: null,
+        }),
+      ).toBe(true);
+    }
+
+    const store = createInMemoryRuntimeStorage();
+    const { scope } = createMockScope("connection-1", store.api);
+    setRequireRuntimeOverride(vi.fn().mockResolvedValue({ ok: true, scope }));
+
+    const controller = new NimiPeriSyncController();
+    controller.bindAppBridge({
+      getState: () => ({
+        cycles: [backedUpCycle],
+        maxNumberOfDisplayedCycles: 6,
+      }),
+      applyState: vi.fn(),
+    });
+
+    const shell = createFakeShell(scope);
+    Object.defineProperty(shell, "snapshot", {
+      value: {
+        identity: {
+          status: "signed-in",
+          user: { displayName: "Ada", handle: "@ada", accountId: "acct-ada" },
+          viewKey: "identity-1",
+          signal: new AbortController().signal,
+        },
+        runtime: { status: "connected", scope },
+        busy: "none",
+        issue: null,
+        pendingRevocation: false,
+        webView: { viewKey: "web-1-1", scope },
+      },
+      writable: true,
+      configurable: true,
+    });
+    controller.attachShell(shell);
+
+    // 1. Test every one of the 6 revocation reason codes + pendingRevocation via nimi:state-change
+    for (const code of allSixCodes) {
+      await storage.account.setCycles("account:acct-ada", [backedUpCycle]);
+      controller.handleScopeConnected(scope, "web-1-1", "account:acct-ada");
+      expect(controller.getSnapshot().revoked).toBe(false);
+
+      const purgeSpy = vi.fn();
+      const unsub = onWellnessPurge(purgeSpy);
+      // Even when identity is already signed-out on the same tick, revocation MUST win and latch revoked: true!
+      shell.dispatchEvent(
+        new CustomEvent("nimi:state-change", {
+          detail: {
+            snapshot: {
+              identity: { status: "signed-out" },
+              runtime: { status: "disconnected" },
+              busy: "none",
+              issue: { area: "runtime", message: "Access revoked", reasonCode: code },
+              pendingRevocation: false,
+              webView: null,
+            },
+          },
+        }),
+      );
+      unsub();
+
+      expect(purgeSpy).toHaveBeenCalledTimes(1);
+      expect(controller.getSnapshot().revoked).toBe(true);
+      expect(controller.getSnapshot().accountKey).toBeNull();
+      expect(controller.getSnapshot().viewKey).toBeNull();
+      expect(await storage.account.getCycles("account:acct-ada")).toBeNull();
+    }
+
+    // 2. Test pendingRevocation: true (with identity signed-out AND signed-in) keeps revoked latched
+    await storage.account.setCycles("account:acct-ada", [backedUpCycle]);
+    controller.handleScopeConnected(scope, "web-1-1", "account:acct-ada");
+    shell.dispatchEvent(
+      new CustomEvent("nimi:revoked", {
+        detail: { reasonCode: "RUNTIME_CLIENT_SOURCE_PAUSED" },
+      }),
+    );
+    // Same-tick nimi:state-change with pendingRevocation: true + signed-out must NOT clear revoked!
+    shell.dispatchEvent(
+      new CustomEvent("nimi:state-change", {
+        detail: {
+          snapshot: {
+            identity: { status: "signed-out" },
+            runtime: { status: "disconnected" },
+            busy: "none",
+            issue: null,
+            pendingRevocation: true,
+            webView: null,
+          },
+        },
+      }),
+    );
+    expect(controller.getSnapshot().revoked).toBe(true);
+    expect(controller.getSnapshot().accountKey).toBeNull();
+    expect(await storage.account.getCycles("account:acct-ada")).toBeNull();
+
+    // Same-tick unexpectedSignOut nimi:state-change without runtime.reason === 'signed-out' also preserves revoked latch
+    shell.dispatchEvent(
+      new CustomEvent("nimi:state-change", {
+        detail: {
+          snapshot: {
+            identity: { status: "signed-out" },
+            runtime: { status: "disconnected" },
+            busy: "none",
+            issue: null,
+            pendingRevocation: false,
+            webView: null,
+          },
+        },
+      }),
+    );
+    expect(controller.getSnapshot().revoked).toBe(true);
+
+    // 3. Explicit nimi:state-change-only signed-out (runtime.reason === 'signed-out', pendingRevocation: false, issue: null)
+    // clears revocation latch AND private state!
+    shell.dispatchEvent(
+      new CustomEvent("nimi:state-change", {
+        detail: {
+          snapshot: {
+            identity: { status: "signed-out" },
+            runtime: { status: "disconnected", reason: "signed-out" },
+            busy: "none",
+            issue: null,
+            pendingRevocation: false,
+            webView: null,
+          },
+        },
+      }),
+    );
+    expect(controller.getSnapshot().revoked).toBe(false);
+    expect(controller.getSnapshot().accountLabel).toBeNull();
+    expect(controller.getSnapshot().accountKey).toBeNull();
+    expect(controller.getSnapshot().viewKey).toBeNull();
+  });
+
+  it("deduplicates same-tick manual-disconnect events and purges accountLabel on subsequent nimi:state-change-only explicit signed-out", async () => {
+    const store = createInMemoryRuntimeStorage();
+    const { scope } = createMockScope("connection-1", store.api);
+    await storage.set.cycles([localCycle]);
+    await storage.account.setCycles("account:acct-ada", [backedUpCycle]);
+
+    const partitionEvents: PeriSessionPartitionEvent[] = [];
+    const controller = new NimiPeriSyncController();
+    controller.bindAppBridge({
+      getState: () => ({
+        cycles: [backedUpCycle],
+        maxNumberOfDisplayedCycles: 6,
+      }),
+      applyState: vi.fn(),
+      onSessionPartitionChange: (ev) => {
+        partitionEvents.push(ev);
+      },
+    });
+
+    const shell = createFakeShell(scope);
+    Object.defineProperty(shell, "snapshot", {
+      value: {
+        identity: {
+          status: "signed-in",
+          user: { displayName: "Ada", handle: "@ada", accountId: "acct-ada" },
+          viewKey: "identity-1",
+          signal: new AbortController().signal,
+        },
+        runtime: { status: "connected", scope },
+        busy: "none",
+        issue: null,
+        pendingRevocation: false,
+        webView: { viewKey: "web-1-1", scope },
+      },
+      writable: true,
+      configurable: true,
+    });
+    controller.attachShell(shell);
+    expect(controller.getSnapshot().accountLabel).toBe("Ada");
+
+    const purgeSpy = vi.fn();
+    const unsub = onWellnessPurge(purgeSpy);
+
+    // Exact @nimiplatform/app-shell@0.27.0 manual-disconnect event sequence:
+    // 1. nimi:scope-change(manual-disconnect)
+    // 2. nimi:disconnected({ manual: true, retained: false })
+    // 3. nimi:state-change(signed-in, runtime.reason: manual-disconnect)
+    shell.dispatchEvent(
+      new CustomEvent("nimi:scope-change", {
+        detail: {
+          scope: null,
+          viewKey: null,
+          retained: false,
+          reason: "manual-disconnect",
+        },
+      }),
+    );
+    shell.dispatchEvent(
+      new CustomEvent("nimi:disconnected", {
+        detail: { manual: true, retained: false },
+      }),
+    );
+    shell.dispatchEvent(
+      new CustomEvent("nimi:state-change", {
+        detail: {
+          snapshot: {
+            identity: {
+              status: "signed-in",
+              user: { displayName: "Ada", handle: "@ada", accountId: "acct-ada" },
+              viewKey: "identity-1",
+              signal: new AbortController().signal,
+            },
+            runtime: { status: "disconnected", reason: "manual-disconnect" },
+            busy: "none",
+            issue: null,
+            pendingRevocation: false,
+            webView: null,
+          },
+        },
+      }),
+    );
+
+    // Deduplicated to 1 purge; account storage wiped; guest storage intact; identity label still signed-in
+    expect(purgeSpy).toHaveBeenCalledTimes(1);
+    expect(controller.getSnapshot().accountKey).toBeNull();
+    expect(controller.getSnapshot().accountLabel).toBe("Ada");
+    expect(await storage.account.getCycles("account:acct-ada")).toBeNull();
+    expect(await storage.getUnsafe.cycles()).toEqual([localCycle]);
+
+    // 4. Subsequent explicit sign-out fires ONLY nimi:state-change (no nimi:scope-change!)
+    shell.dispatchEvent(
+      new CustomEvent("nimi:state-change", {
+        detail: {
+          snapshot: {
+            identity: { status: "signed-out" },
+            runtime: { status: "disconnected", reason: "signed-out" },
+            busy: "none",
+            issue: null,
+            pendingRevocation: false,
+            webView: null,
+          },
+        },
+      }),
+    );
+    unsub();
+
+    expect(purgeSpy).toHaveBeenCalledTimes(2);
+    expect(controller.getSnapshot().accountLabel).toBeNull();
+    expect(controller.getSnapshot().revoked).toBe(false);
+    expect(
+      partitionEvents.filter((ev) => ev.kind === "account-cleared").length,
+    ).toBe(2);
+    expect(await storage.getUnsafe.cycles()).toEqual([localCycle]);
   });
 });

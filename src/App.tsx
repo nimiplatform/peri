@@ -106,8 +106,7 @@ const App = (props: AppProps) => {
     maxNumberOfDisplayedCycles,
     theme,
   };
-
-  useStartNimiSync();
+  const cyclesEpochRef = useRef(0);
 
   const changeLanguage = useCallback(
     (lng: string) => {
@@ -119,12 +118,19 @@ const App = (props: AppProps) => {
   const updateCycles = useCallback(
     async (newCycles: Cycle[]) => {
       try {
+        cyclesEpochRef.current += 1;
         const slicedCycles = newCycles.slice(
           0,
           getMaxStoredCountOfCycles(maxNumberOfDisplayedCycles),
         );
         setCycles(slicedCycles);
-        await storage.set.cycles(slicedCycles);
+        const activeAccountKey = nimiPeriSync.getActiveAccountKey();
+        if (activeAccountKey) {
+          // Keep authenticated personal cycle edits strictly isolated from guest storage.
+          await storage.account.setCycles(activeAccountKey, slicedCycles);
+        } else {
+          await storage.set.cycles(slicedCycles);
+        }
 
         if (configuration.features.notifications && notificationEnabled) {
           await updateNotifications(newCycles, maxNumberOfDisplayedCycles);
@@ -215,6 +221,7 @@ const App = (props: AppProps) => {
         language: getCurrentTranslation(),
       }),
       applyState: async (data) => {
+        cyclesEpochRef.current += 1;
         const nextMax =
           data.maxNumberOfDisplayedCycles > 0
             ? data.maxNumberOfDisplayedCycles
@@ -224,10 +231,18 @@ const App = (props: AppProps) => {
         setCycles(sliced);
         setMaxNumberOfDisplayedCycles(nextMax);
 
-        await storage.set.cycles(sliced).catch((err) => console.error(err));
-        await storage.set
-          .maxNumberOfDisplayedCycles(nextMax)
-          .catch((err) => console.error(err));
+        const activeAccountKey = nimiPeriSync.getActiveAccountKey();
+        if (activeAccountKey) {
+          // Never write account-restored private health records into shared guest storage.
+          await storage.account
+            .setCycles(activeAccountKey, sliced)
+            .catch((err) => console.error(err));
+        } else {
+          await storage.set.cycles(sliced).catch((err) => console.error(err));
+          await storage.set
+            .maxNumberOfDisplayedCycles(nextMax)
+            .catch((err) => console.error(err));
+        }
 
         if (data.theme && data.theme !== latestStateRef.current.theme) {
           updateTheme(data.theme);
@@ -240,11 +255,61 @@ const App = (props: AppProps) => {
             .catch((err) => console.error(err));
         }
       },
+      onSessionPartitionChange: async (event) => {
+        if (event.kind === "account-cleared") {
+          const epoch = ++cyclesEpochRef.current;
+          // Immediately clear any account-bound records from view before restoring
+          // strictly untouched local guest storage.
+          setCycles([]);
+          const guestCycles = await storage.getUnsafe
+            .cycles()
+            .catch(() => null);
+          if (
+            cyclesEpochRef.current === epoch &&
+            nimiPeriSync.getActiveAccountKey() === null
+          ) {
+            setCycles(guestCycles ?? []);
+          }
+          return;
+        }
+
+        if (event.switchedAccount) {
+          // Cross-account switch: immediately wipe previous account records so
+          // zero personal data ever appears in the next account's view.
+          const epoch = ++cyclesEpochRef.current;
+          setCycles([]);
+          const nextAccountCycles = await storage.account
+            .getCycles(event.accountKey)
+            .catch(() => null);
+          if (
+            cyclesEpochRef.current === epoch &&
+            nimiPeriSync.getActiveAccountKey() === event.accountKey &&
+            nextAccountCycles !== null
+          ) {
+            setCycles(nextAccountCycles);
+          }
+          return;
+        }
+
+        const epoch = cyclesEpochRef.current;
+        const accountCycles = await storage.account
+          .getCycles(event.accountKey)
+          .catch(() => null);
+        if (
+          cyclesEpochRef.current === epoch &&
+          nimiPeriSync.getActiveAccountKey() === event.accountKey &&
+          accountCycles !== null
+        ) {
+          setCycles(accountCycles);
+        }
+      },
     });
     return () => {
       nimiPeriSync.bindAppBridge(null);
     };
   }, [updateTheme]);
+
+  useStartNimiSync();
 
   useEffect(() => {
     if (!configuration.features.useCustomVersionUpdate) {
@@ -264,12 +329,50 @@ const App = (props: AppProps) => {
   }, []);
 
   useEffect(() => {
-    storage.get
-      .cycles()
-      .then(setCycles)
-      .catch((err) =>
-        console.error(`Can't get cycles ${(err as Error).message}`),
-      );
+    const initialEpoch = cyclesEpochRef.current;
+    const activeAccountKey = nimiPeriSync.getActiveAccountKey();
+
+    if (activeAccountKey) {
+      storage.account
+        .getCycles(activeAccountKey)
+        .then((accountCycles) => {
+          if (
+            cyclesEpochRef.current !== initialEpoch ||
+            nimiPeriSync.getActiveAccountKey() !== activeAccountKey
+          ) {
+            return;
+          }
+          if (accountCycles !== null) {
+            setCycles(accountCycles);
+            return;
+          }
+          return storage.get.cycles().then((guestCycles) => {
+            if (
+              cyclesEpochRef.current === initialEpoch &&
+              nimiPeriSync.getActiveAccountKey() === activeAccountKey
+            ) {
+              setCycles(guestCycles);
+            }
+          });
+        })
+        .catch((err) =>
+          console.error(`Can't get cycles ${(err as Error).message}`),
+        );
+    } else {
+      storage.get
+        .cycles()
+        .then((guestCycles) => {
+          if (
+            cyclesEpochRef.current === initialEpoch &&
+            nimiPeriSync.getActiveAccountKey() === null
+          ) {
+            setCycles(guestCycles);
+          }
+        })
+        .catch((err) =>
+          console.error(`Can't get cycles ${(err as Error).message}`),
+        );
+    }
 
     storage.get
       .language()

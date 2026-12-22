@@ -4,6 +4,7 @@ android/
 coverage/
 demonstration/
 dist/
+dist-web/
 info/
 node_modules/
 public/

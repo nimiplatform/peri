@@ -9,6 +9,7 @@ import {
 import { isNimiStorageNotFoundError } from "@nimiplatform/sdk/app";
 import type { NimiJsonValue } from "@nimiplatform/sdk/contracts";
 import type { Cycle } from "../data/ICycle";
+import { storage } from "../data/Storage";
 import {
   guardNimiRuntime,
   isBlockedNimiResult,
@@ -23,16 +24,10 @@ export const PERI_BACKUP_ASSET_PATH = "peri/v1/cycles-payload.json";
 export const INLINE_JSON_LIMIT_BYTES = 200 * 1024;
 
 export type NimiBackupStatus =
-  | "idle"
-  | "backing-up"
-  | "restoring"
-  | "confirmed"
-  | "error";
+  "idle" | "backing-up" | "restoring" | "confirmed" | "error";
 
 export type ScopeLossKind =
-  | "transient-disconnect"
-  | "manual-disconnect"
-  | "sign-out-or-revoked";
+  "transient-disconnect" | "manual-disconnect" | "sign-out-or-revoked";
 
 export interface PeriBackupData {
   readonly cycles: Cycle[];
@@ -73,24 +68,38 @@ export interface NimiSyncSnapshot {
   readonly connected: boolean;
   readonly status: NimiBackupStatus;
   readonly accountLabel: string | null;
+  readonly accountKey: string | null;
   readonly viewKey: string | null;
   readonly revision: number;
   readonly lastConfirmedAt: string | null;
   readonly remoteSummary: PeriBackupSummary | null;
   readonly lastError: string | null;
+  readonly revoked: boolean;
 }
+
+export type PeriSessionPartitionEvent =
+  | {
+      readonly kind: "account-connected";
+      readonly accountKey: string;
+      readonly viewKey: string;
+      readonly switchedAccount: boolean;
+    }
+  | {
+      readonly kind: "account-cleared";
+      readonly reason: "sign-out-or-revoked" | "manual-disconnect";
+    };
 
 export interface PeriAppStateBridge {
   readonly getState: () => PeriBackupData;
   readonly applyState: (data: PeriBackupData) => Promise<void> | void;
+  readonly onSessionPartitionChange?: (
+    event: PeriSessionPartitionEvent,
+  ) => Promise<void> | void;
 }
 
 export type BackupActionResult = "backed-up" | "connection-required" | "error";
 export type RestoreActionResult =
-  | "restored"
-  | "empty"
-  | "connection-required"
-  | "error";
+  "restored" | "empty" | "connection-required" | "error";
 
 type RuntimeStorage = NimiAppScope["client"]["storage"];
 type SnapshotListener = (snapshot: NimiSyncSnapshot) => void;
@@ -271,22 +280,86 @@ export function classifyScopeLoss(detail?: {
   readonly retained?: boolean;
   readonly reason?: NimiScopeChangeReason;
 }): ScopeLossKind {
-  if (detail?.reason === "signed-out" || detail?.reason === "revoked") {
+  if (
+    detail?.reason === "signed-out" ||
+    detail?.reason === "revoked" ||
+    detail?.reason === "session-changed"
+  ) {
     return "sign-out-or-revoked";
   }
   if (detail?.reason === "manual-disconnect") {
     return "manual-disconnect";
   }
-  if (
-    detail?.retained === true ||
-    detail?.reason === "transient-disconnect"
-  ) {
+  if (detail?.retained === true || detail?.reason === "transient-disconnect") {
     return "transient-disconnect";
   }
   if (detail?.retained === false) {
     return "sign-out-or-revoked";
   }
   return "transient-disconnect";
+}
+
+/** All 6 `@nimiplatform/app-shell@0.27.0` revocation / pause reason codes. */
+export const NIMI_REVOCATION_REASON_CODES = new Set<string>([
+  "RUNTIME_CLIENT_SOURCE_PAUSED",
+  "RUNTIME_CLIENT_NOT_ADMITTED",
+  "SOURCE_NOT_ALLOWED",
+  "RUNTIME_CLIENT_CONTEXT_INVALID",
+  "PRIMARY_RUNTIME_BINDING_CHANGED",
+  "RUNTIME_CLIENT_SOURCE_CHANGED",
+]);
+
+export function isSnapshotRevoked(
+  snapshot: NimiAppSessionSnapshot | null | undefined,
+): boolean {
+  if (!snapshot) return false;
+  if (snapshot.pendingRevocation === true) return true;
+  const reasonCode = snapshot.issue?.reasonCode;
+  return (
+    typeof reasonCode === "string" &&
+    NIMI_REVOCATION_REASON_CODES.has(reasonCode)
+  );
+}
+
+/**
+ * Resolves the stable session view key with `ev.detail.viewKey` ->
+ * `snapshot.webView.viewKey` -> `scope.viewKey` precedence so transient
+ * reconnects and Desktop (`webView === null`) transitions stay consistent.
+ */
+export function resolveStableViewKey(
+  snapshot: NimiAppSessionSnapshot | null | undefined,
+  scope: NimiAppScope | null | undefined,
+  eventViewKey?: string | null,
+): string | null {
+  if (typeof eventViewKey === "string" && eventViewKey.trim().length > 0) {
+    return eventViewKey;
+  }
+  const webViewKey = snapshot?.webView?.viewKey;
+  if (typeof webViewKey === "string" && webViewKey.trim().length > 0) {
+    return webViewKey;
+  }
+  const scopeKey = scope?.viewKey;
+  if (typeof scopeKey === "string" && scopeKey.trim().length > 0) {
+    return scopeKey;
+  }
+  return null;
+}
+
+/**
+ * Resolves a stable account partition key (`account:<accountId>` when signed in
+ * with a verified accountId, falling back to the stable `viewKey`).
+ */
+export function resolveAccountKey(
+  snapshot: NimiAppSessionSnapshot | null | undefined,
+  stableViewKey: string | null,
+): string | null {
+  if (snapshot?.identity?.status === "signed-in") {
+    const accountId = snapshot.identity.user?.accountId;
+    if (typeof accountId === "string" && accountId.trim().length > 0) {
+      return `account:${accountId}`;
+    }
+  }
+  return stableViewKey;
 }
 
 function resolveAccountLabel(
@@ -312,6 +385,7 @@ export class NimiPeriSyncController {
   private shell: NimiShellElement | null = null;
   private activeScope: NimiAppScope | null = null;
   private activeViewKey: string | null = null;
+  private activeAccountKey: string | null = null;
   private bridge: PeriAppStateBridge | null = null;
   private cleanupShellListeners: (() => void) | null = null;
   private state: NimiSyncSnapshot;
@@ -322,16 +396,22 @@ export class NimiPeriSyncController {
       connected: false,
       status: "idle",
       accountLabel: null,
+      accountKey: null,
       viewKey: null,
       revision: 0,
       lastConfirmedAt: null,
       remoteSummary: null,
       lastError: null,
+      revoked: false,
     };
   }
 
   getSnapshot(): NimiSyncSnapshot {
     return this.state;
+  }
+
+  getActiveAccountKey(): string | null {
+    return this.activeAccountKey;
   }
 
   subscribe(listener: SnapshotListener): () => void {
@@ -356,16 +436,39 @@ export class NimiPeriSyncController {
     }
   }
 
-  private hasCachedAccountState(): boolean {
+  private hasRuntimeOrBackupState(): boolean {
     return (
       this.activeScope !== null ||
       this.activeViewKey !== null ||
+      this.activeAccountKey !== null ||
       this.state.connected ||
-      this.state.accountLabel !== null ||
+      this.state.accountKey !== null ||
       this.state.viewKey !== null ||
       this.state.revision > 0 ||
       this.state.lastConfirmedAt !== null ||
       this.state.remoteSummary !== null
+    );
+  }
+
+  private hasCachedAccountState(): boolean {
+    return this.hasRuntimeOrBackupState() || this.state.accountLabel !== null;
+  }
+
+  private isCrossAccountTransition(
+    resolvedViewKey: string,
+    resolvedAccountKey: string,
+  ): boolean {
+    if (
+      this.activeAccountKey !== null &&
+      this.activeAccountKey.startsWith("account:") &&
+      resolvedAccountKey.startsWith("account:")
+    ) {
+      return this.activeAccountKey !== resolvedAccountKey;
+    }
+    return (
+      (this.activeAccountKey !== null &&
+        this.activeAccountKey !== resolvedAccountKey) ||
+      (this.activeViewKey !== null && this.activeViewKey !== resolvedViewKey)
     );
   }
 
@@ -416,6 +519,19 @@ export class NimiPeriSyncController {
     this.shell = null;
     this.activeScope = null;
     this.activeViewKey = null;
+    this.activeAccountKey = null;
+    this.setState({
+      connected: false,
+      status: "idle",
+      accountLabel: null,
+      accountKey: null,
+      viewKey: null,
+      revision: 0,
+      lastConfirmedAt: null,
+      remoteSummary: null,
+      lastError: null,
+      revoked: false,
+    });
   }
 
   /** Test seam & internal helper to bind a `<nimi-shell>` instance. */
@@ -433,18 +549,39 @@ export class NimiPeriSyncController {
           readonly reason?: NimiScopeChangeReason;
         }>
       ).detail;
+      const snapshot = shell.snapshot ?? null;
+      if (isSnapshotRevoked(snapshot)) {
+        if (this.hasCachedAccountState() || !this.state.revoked) {
+          this.handleScopeLost("sign-out-or-revoked", "revoked");
+        }
+        return;
+      }
       if (detail?.scope && !detail.scope.signal.aborted) {
-        this.handleScopeConnected(
-          detail.scope,
-          detail.viewKey ?? detail.scope.viewKey,
-        );
+        const stableViewKey =
+          resolveStableViewKey(snapshot, detail.scope, detail.viewKey) ??
+          detail.scope.viewKey;
+        const accountKey =
+          resolveAccountKey(snapshot, stableViewKey) ?? stableViewKey;
+        this.handleScopeConnected(detail.scope, stableViewKey, accountKey);
       } else {
-        this.handleScopeLost(classifyScopeLoss(detail));
+        const lossKind = classifyScopeLoss(detail);
+        if (
+          lossKind === "sign-out-or-revoked" &&
+          detail?.reason === "revoked" &&
+          this.state.revoked &&
+          !this.hasCachedAccountState()
+        ) {
+          return;
+        }
+        this.handleScopeLost(lossKind, detail?.reason);
       }
     };
 
     const onRevoked = () => {
-      this.handleScopeLost("sign-out-or-revoked");
+      if (this.state.revoked && !this.hasCachedAccountState()) {
+        return;
+      }
+      this.handleScopeLost("sign-out-or-revoked", "revoked");
     };
 
     const onDisconnected = (event: Event) => {
@@ -455,11 +592,19 @@ export class NimiPeriSyncController {
         }>
       ).detail;
       if (detail?.retained === false) {
-        this.handleScopeLost(
-          detail.manual ? "manual-disconnect" : "sign-out-or-revoked",
-        );
+        if (detail.manual) {
+          if (!this.hasRuntimeOrBackupState()) {
+            return;
+          }
+          this.handleScopeLost("manual-disconnect", "manual-disconnect");
+        } else {
+          if (!this.hasCachedAccountState()) {
+            return;
+          }
+          this.handleScopeLost("sign-out-or-revoked", "session-changed");
+        }
       } else {
-        this.handleScopeLost("transient-disconnect");
+        this.handleScopeLost("transient-disconnect", "transient-disconnect");
       }
     };
 
@@ -468,15 +613,96 @@ export class NimiPeriSyncController {
         event as CustomEvent<{ readonly snapshot: NimiAppSessionSnapshot }>
       ).detail;
       const snapshot = detail?.snapshot ?? shell.snapshot ?? null;
+      const hadAccountState = this.hasCachedAccountState();
+
+      // 1. Check pendingRevocation and all 6 @nimiplatform/app-shell@0.27.0
+      // revocation reason codes FIRST so revocation is never masked or cleared
+      // by a revoked snapshot.
+      if (isSnapshotRevoked(snapshot)) {
+        if (hadAccountState || !this.state.revoked) {
+          this.handleScopeLost("sign-out-or-revoked", "revoked");
+        }
+        return;
+      }
+
+      const runtimeReason =
+        snapshot?.runtime?.status === "disconnected"
+          ? snapshot.runtime.reason
+          : undefined;
+
+      // 2. Explicit signed-out (including nimi:state-change-only transitions
+      // after manual-disconnect or revoked): clear revocation latch & private state.
+      if (snapshot?.identity?.status === "signed-out") {
+        if (runtimeReason === "signed-out") {
+          if (hadAccountState || this.state.revoked) {
+            this.handleScopeLost("sign-out-or-revoked", "signed-out");
+          } else {
+            void storage.account.clearAll();
+          }
+          return;
+        }
+        // Non-manual signed-out (e.g. same-tick nimi:state-change right after
+        // nimi:revoked unexpectedSignOut): preserve revocation latch if already
+        // revoked; otherwise purge any lingering private state.
+        if (this.state.revoked) {
+          if (hadAccountState) {
+            this.handleScopeLost("sign-out-or-revoked", "revoked");
+          }
+          return;
+        }
+        if (hadAccountState) {
+          this.handleScopeLost("sign-out-or-revoked", "signed-out");
+          return;
+        }
+        void storage.account.clearAll();
+        return;
+      }
+
+      // 3. Identity unavailable (e.g. Desktop session lost).
+      if (snapshot?.identity?.status === "unavailable") {
+        if (hadAccountState) {
+          this.handleScopeLost("sign-out-or-revoked", "session-changed");
+        }
+        return;
+      }
+
+      // 4. Signed-in state: verify same-account consistency using verified
+      // accountId and unified resolveStableViewKey (consistent across Desktop
+      // webView: null and Hosted Web webView).
+      if (snapshot?.identity?.status === "signed-in") {
+        const nextScope =
+          snapshot.runtime.status === "connected"
+            ? snapshot.runtime.scope
+            : snapshot.webView?.scope ?? null;
+        const stableViewKey = resolveStableViewKey(snapshot, nextScope);
+        const nextAccountKey = resolveAccountKey(snapshot, stableViewKey);
+
+        if (
+          this.activeAccountKey !== null &&
+          nextAccountKey !== null &&
+          this.activeAccountKey.startsWith("account:") &&
+          nextAccountKey.startsWith("account:") &&
+          this.activeAccountKey !== nextAccountKey
+        ) {
+          this.handleScopeLost("sign-out-or-revoked", "session-changed");
+          return;
+        }
+
+        const label = resolveAccountLabel(snapshot);
+        const shouldClearRevoked =
+          this.state.revoked && snapshot.runtime.status === "connected";
+        if (label !== this.state.accountLabel || shouldClearRevoked) {
+          this.setState({
+            accountLabel: label,
+            ...(shouldClearRevoked ? { revoked: false } : {}),
+          });
+        }
+        return;
+      }
+
       const label = resolveAccountLabel(snapshot);
       if (label !== this.state.accountLabel) {
         this.setState({ accountLabel: label });
-      }
-      if (
-        snapshot?.identity?.status === "signed-out" &&
-        this.hasCachedAccountState()
-      ) {
-        this.handleScopeLost("sign-out-or-revoked");
       }
     };
 
@@ -492,53 +718,97 @@ export class NimiPeriSyncController {
       shell.removeEventListener("nimi:state-change", onStateChange);
     };
 
+    const initialSnapshot = shell.snapshot ?? null;
+    if (isSnapshotRevoked(initialSnapshot)) {
+      this.handleScopeLost("sign-out-or-revoked", "revoked");
+      return;
+    }
     this.setState({
-      accountLabel: resolveAccountLabel(shell.snapshot ?? null),
+      accountLabel: resolveAccountLabel(initialSnapshot),
     });
     if (shell.scope && !shell.scope.signal.aborted) {
-      this.handleScopeConnected(shell.scope, shell.scope.viewKey);
+      const stableViewKey =
+        resolveStableViewKey(initialSnapshot, shell.scope) ??
+        shell.scope.viewKey;
+      const accountKey =
+        resolveAccountKey(initialSnapshot, stableViewKey) ?? stableViewKey;
+      this.handleScopeConnected(shell.scope, stableViewKey, accountKey);
+    } else if (initialSnapshot?.identity?.status === "signed-out") {
+      // Sweep any orphaned account-scoped entries left behind by an expired session.
+      void storage.account.clearAll();
     }
   }
 
-  handleScopeConnected(scope: NimiAppScope, viewKey: string): void {
-    const isAccountSwitch =
-      this.activeViewKey !== null && this.activeViewKey !== viewKey;
+  handleScopeConnected(
+    scope: NimiAppScope,
+    viewKey: string,
+    accountKey?: string | null,
+  ): void {
+    const snapshot = (this.shell ?? getNimiShell())?.snapshot ?? null;
+    const resolvedViewKey =
+      resolveStableViewKey(snapshot, scope, viewKey) ?? scope.viewKey;
+    const resolvedAccountKey =
+      accountKey ??
+      resolveAccountKey(snapshot, resolvedViewKey) ??
+      resolvedViewKey;
+    const isAccountSwitch = this.isCrossAccountTransition(
+      resolvedViewKey,
+      resolvedAccountKey,
+    );
 
     this.activeScope = scope;
-    this.activeViewKey = viewKey;
+    this.activeViewKey = resolvedViewKey;
+    this.activeAccountKey = resolvedAccountKey;
 
     if (isAccountSwitch) {
-      // Clear private in-memory reflections and backup metadata from the previous account
-      // without ever silently overwriting or wiping Peri's local cycle calendar.
+      // Strictly isolate cross-account transitions: purge previous account's
+      // in-memory wellness reflections, backup metadata, and account-scoped storage.
       emitWellnessPurge();
+      void storage.account.clearAll();
       this.setState({
         connected: true,
         status: "idle",
-        viewKey,
-        accountLabel: resolveAccountLabel(this.shell?.snapshot ?? null),
+        viewKey: resolvedViewKey,
+        accountKey: resolvedAccountKey,
+        accountLabel: resolveAccountLabel(snapshot),
         revision: 0,
         lastConfirmedAt: null,
         remoteSummary: null,
         lastError: null,
+        revoked: false,
+      });
+      void this.bridge?.onSessionPartitionChange?.({
+        kind: "account-connected",
+        accountKey: resolvedAccountKey,
+        viewKey: resolvedViewKey,
+        switchedAccount: true,
       });
       return;
     }
 
     this.setState({
       connected: true,
-      viewKey,
-      accountLabel: resolveAccountLabel(this.shell?.snapshot ?? null),
+      viewKey: resolvedViewKey,
+      accountKey: resolvedAccountKey,
+      accountLabel: resolveAccountLabel(snapshot),
       lastError: null,
+      revoked: false,
+    });
+    void this.bridge?.onSessionPartitionChange?.({
+      kind: "account-connected",
+      accountKey: resolvedAccountKey,
+      viewKey: resolvedViewKey,
+      switchedAccount: false,
     });
   }
 
-  handleScopeLost(kind: ScopeLossKind): void {
+  handleScopeLost(kind: ScopeLossKind, reason?: NimiScopeChangeReason): void {
     this.activeScope = null;
 
     if (kind === "transient-disconnect") {
       // Transient disconnect (retained: true / reason: 'transient-disconnect'):
       // ONLY abort in-flight AI streams. NEVER clear active cycle calendar,
-      // local health logs, displayed wellness reflections, or retained metadata.
+      // retained account partition, displayed wellness reflections, or backup metadata.
       abortAllNimiWellnessStreams();
       this.setState({
         connected: false,
@@ -552,34 +822,52 @@ export class NimiPeriSyncController {
     }
 
     if (kind === "manual-disconnect") {
-      abortAllNimiWellnessStreams();
+      emitWellnessPurge();
       this.activeViewKey = null;
+      this.activeAccountKey = null;
+      void storage.account.clearAll();
       this.setState({
         connected: false,
         status: "idle",
         viewKey: null,
+        accountKey: null,
         revision: 0,
         lastConfirmedAt: null,
         remoteSummary: null,
         lastError: null,
       });
+      void this.bridge?.onSessionPartitionChange?.({
+        kind: "account-cleared",
+        reason: "manual-disconnect",
+      });
       return;
     }
 
-    // Explicit sign-out or revocation: cancel in-flight streams, clear in-memory
-    // sensitive AI reflections, and clear private Nimi PC backup metadata cache.
-    // Active local cycle calendar and local health logs are NEVER wiped.
+    // Explicit sign-out, revocation, or session change:
+    // Cancel in-flight streams, purge sensitive AI wellness reflections, purge
+    // private Nimi PC backup metadata, wipe account-scoped cycle storage, and
+    // restore strictly isolated guest state. Explicit `signed-out` also clears
+    // any prior revocation flag cleanly.
+    const nextRevoked = reason === "revoked";
     emitWellnessPurge();
     this.activeViewKey = null;
+    this.activeAccountKey = null;
+    void storage.account.clearAll();
     this.setState({
       connected: false,
       status: "idle",
       accountLabel: null,
       viewKey: null,
+      accountKey: null,
       revision: 0,
       lastConfirmedAt: null,
       remoteSummary: null,
       lastError: null,
+      revoked: nextRevoked,
+    });
+    void this.bridge?.onSessionPartitionChange?.({
+      kind: "account-cleared",
+      reason: "sign-out-or-revoked",
     });
   }
 
@@ -605,14 +893,30 @@ export class NimiPeriSyncController {
     }
 
     const { scope } = guard;
-    this.activeScope = scope;
-    this.activeViewKey = scope.viewKey;
+    const snapshot = (this.shell ?? getNimiShell())?.snapshot ?? null;
+    const stableViewKey =
+      resolveStableViewKey(snapshot, scope) ?? scope.viewKey;
+    const accountKey =
+      resolveAccountKey(snapshot, stableViewKey) ?? stableViewKey;
+    const isAccountSwitch = this.isCrossAccountTransition(
+      stableViewKey,
+      accountKey,
+    );
+    if (isAccountSwitch) {
+      this.handleScopeConnected(scope, stableViewKey, accountKey);
+    } else {
+      this.activeScope = scope;
+      this.activeViewKey = stableViewKey;
+      this.activeAccountKey = accountKey;
+    }
     this.setState({
       connected: true,
-      viewKey: scope.viewKey,
-      accountLabel: resolveAccountLabel(this.shell?.snapshot ?? null),
+      viewKey: stableViewKey,
+      accountKey,
+      accountLabel: resolveAccountLabel(snapshot),
       status: "backing-up",
       lastError: null,
+      revoked: false,
     });
 
     const currentData = this.captureCurrentData();
@@ -675,14 +979,30 @@ export class NimiPeriSyncController {
     }
 
     const { scope } = guard;
-    this.activeScope = scope;
-    this.activeViewKey = scope.viewKey;
+    const snapshot = (this.shell ?? getNimiShell())?.snapshot ?? null;
+    const stableViewKey =
+      resolveStableViewKey(snapshot, scope) ?? scope.viewKey;
+    const accountKey =
+      resolveAccountKey(snapshot, stableViewKey) ?? stableViewKey;
+    const isAccountSwitch = this.isCrossAccountTransition(
+      stableViewKey,
+      accountKey,
+    );
+    if (isAccountSwitch) {
+      this.handleScopeConnected(scope, stableViewKey, accountKey);
+    } else {
+      this.activeScope = scope;
+      this.activeViewKey = stableViewKey;
+      this.activeAccountKey = accountKey;
+    }
     this.setState({
       connected: true,
-      viewKey: scope.viewKey,
-      accountLabel: resolveAccountLabel(this.shell?.snapshot ?? null),
+      viewKey: stableViewKey,
+      accountKey,
+      accountLabel: resolveAccountLabel(snapshot),
       status: "restoring",
       lastError: null,
+      revoked: false,
     });
 
     try {

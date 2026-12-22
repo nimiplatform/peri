@@ -268,7 +268,6 @@ const Importer = () => {
   const onImportClick = async () => {
     console.log("Import config");
     const config = await importConfig();
-    await storage.set.cycles(config.cycles);
     await storage.set.theme(config.theme);
     await storage.set.language(config.language);
     updateCycles(config.cycles);
@@ -306,16 +305,21 @@ const Importer = () => {
 
 const Exporter = () => {
   const { t } = useTranslation();
+  const cycles = useContext(CyclesContext).cycles;
   const theme = useContext(ThemeContext).theme;
+  const maxNumberOfDisplayedCycles =
+    useContext(SettingsContext).maxNumberOfDisplayedCycles;
 
   const onExportClick = async () => {
-    const cycles = await storage.get.cycles();
-    const language = await storage.get.language();
-    const theme = await storage.get.theme();
-    const isNotificationEnabled = await storage.get.isNotificationEnabled();
-    const lastNotificationId = await storage.get.lastNotificationId();
-    const maxNumberOfDisplayedCycles =
-      await storage.get.maxNumberOfDisplayedCycles();
+    const language =
+      (await storage.getUnsafe.language().catch(() => null)) ??
+      getCurrentTranslation();
+    const isNotificationEnabled = await storage.get
+      .isNotificationEnabled()
+      .catch(() => false);
+    const lastNotificationId = await storage.get
+      .lastNotificationId()
+      .catch(() => 0);
     await exportConfig({
       cycles,
       language,

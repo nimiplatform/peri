@@ -1,13 +1,24 @@
 import fs from "node:fs";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
-import type { NimiAppScope } from "@nimiplatform/app-shell";
+import type { NimiAppScope, NimiShellElement } from "@nimiplatform/app-shell";
 import type { NimiLocalAppTextTurnEvent } from "@nimiplatform/sdk/app";
 import App from "../App";
 import TabWellness from "../pages/TabWellness";
 import { CyclesContext, SettingsContext, ThemeContext } from "../state/Context";
 import type { Cycle } from "../data/ICycle";
+import { ACCOUNT_CYCLES_KEY_PREFIX, storage } from "../data/Storage";
+import { init as initTranslation } from "../utils/translation";
+import { NimiBackupSection } from "../nimi/NimiBackupSection";
 import {
   NIMI_CONNECTION_REQUIRED_REASON_CODE,
   setRequireRuntimeOverride,
@@ -21,7 +32,11 @@ import {
   getActiveNimiWellnessStreamCount,
   streamWellnessReflection,
 } from "../nimi/wellness";
-import { nimiPeriSync } from "../nimi/storage-sync";
+import {
+  nimiPeriSync,
+  PERI_BACKUP_JSON_PATH,
+  type PeriBackupPayload,
+} from "../nimi/storage-sync";
 
 function createSampleCycles(): Cycle[] {
   const now = new Date();
@@ -75,6 +90,10 @@ function createMockScope(
 }
 
 describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
+  beforeAll(async () => {
+    await initTranslation();
+  });
+
   beforeEach(() => {
     setRequireRuntimeOverride(null);
     abortAllNimiWellnessStreams();
@@ -126,7 +145,11 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
 
   it("anonymized wellness summary and formatted prompt NEVER contain raw calendar dates", () => {
     const cycles: Cycle[] = [
-      { cycleLength: 0, periodLength: 5, startDate: "2026-04-02T00:00:00.000Z" },
+      {
+        cycleLength: 0,
+        periodLength: 5,
+        startDate: "2026-04-02T00:00:00.000Z",
+      },
       {
         cycleLength: 30,
         periodLength: 5,
@@ -192,13 +215,15 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
       </CyclesContext.Provider>,
     );
 
-    // Non-medical disclaimer, local_only privacy indicator, and model pill are visible; no Guest Preview banner.
+    // Non-medical disclaimer, local_only privacy indicator, local-storage disclosure, and model pill are visible; no Guest Preview banner.
     expect(getByTestId("wellness-non-medical-notice")).toBeTruthy();
     expect(getByTestId("wellness-local-only-badge")).toBeTruthy();
+    expect(getByTestId("nimi-local-storage-disclosure-card")).toBeTruthy();
     expect(
       document.querySelector(`nimi-model-pill[slot-id="${WELLNESS_SLOT_ID}"]`),
     ).not.toBeNull();
     expect(container.textContent ?? "").not.toMatch(/Guest Preview/i);
+    expect(container.textContent ?? "").not.toMatch(/Not connected to Nimi/i);
     expect(container.textContent ?? "").not.toMatch(/Disconnected/i);
 
     fireEvent.click(getByTestId("wellness-generate-btn"));
@@ -291,9 +316,9 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
 
     await vi.waitFor(() => {
       expect(queryByTestId("wellness-error-box")).toBeNull();
-      expect(queryByTestId("wellness-output-card")?.textContent ?? "").toContain(
-        "Cycle summary:",
-      );
+      expect(
+        queryByTestId("wellness-output-card")?.textContent ?? "",
+      ).toContain("Cycle summary:");
     });
 
     expect(streamTurnSpy).toHaveBeenCalledWith(
@@ -305,9 +330,9 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
     // Finish streaming cleanly
     releaseSecondChunk();
     await vi.waitFor(() => {
-      expect(queryByTestId("wellness-output-card")?.textContent ?? "").toContain(
-        "regular 27-29 day pattern.",
-      );
+      expect(
+        queryByTestId("wellness-output-card")?.textContent ?? "",
+      ).toContain("regular 27-29 day pattern.");
     });
     expect(getActiveNimiWellnessStreamCount()).toBe(0);
 
@@ -403,5 +428,435 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
     if (result.status === "error") {
       expect(result.message).toContain("ROUTE_POLICY_CONSTRAINT_LOCAL_ONLY");
     }
+  });
+
+  it("shows clear local-storage disclosure in menu/card backup UI and Welcome modal without prefilling or status nags", () => {
+    window.localStorage.clear();
+    const siblingShell = document.createElement("nimi-shell");
+    document.body.prepend(siblingShell);
+    nimiPeriSync.start();
+
+    const { container, getByTestId } = render(
+      <ThemeContext.Provider value={{ theme: "basic", updateTheme: vi.fn() }}>
+        <NimiBackupSection variant="menu" />
+        <NimiBackupSection variant="card" />
+      </ThemeContext.Provider>,
+    );
+    expect(
+      getByTestId("nimi-local-storage-disclosure-menu").textContent ?? "",
+    ).toMatch(/local storage/i);
+    expect(
+      getByTestId("nimi-local-storage-disclosure-card").textContent ?? "",
+    ).toMatch(/local storage/i);
+    expect(container.textContent ?? "").not.toMatch(
+      /Guest Preview|Not connected to Nimi|Disconnected/i,
+    );
+
+    const welcomeSource = fs.readFileSync(
+      path.resolve(process.cwd(), "src/modals/WelcomeModal.tsx"),
+      "utf-8",
+    );
+    expect(welcomeSource).toContain("welcome-local-storage-disclosure");
+  });
+
+  it("preserves synthetic guest calendar on reopen, never auto-uploads, and strictly isolates personal records on sign-out, revocation, and cross-account switch", async () => {
+    window.localStorage.clear();
+    const syntheticGuestCycle: Cycle = {
+      cycleLength: 28,
+      periodLength: 5,
+      startDate: "2026-01-10T00:00:00.000Z",
+    };
+    const privateAccountACycle: Cycle = {
+      cycleLength: 31,
+      periodLength: 6,
+      startDate: "2026-05-19T00:00:00.000Z",
+    };
+
+    const siblingShell = document.createElement(
+      "nimi-shell",
+    ) as NimiShellElement;
+    Object.defineProperty(siblingShell, "scope", {
+      value: null,
+      writable: true,
+      configurable: true,
+    });
+    Object.defineProperty(siblingShell, "snapshot", {
+      value: {
+        identity: { status: "signed-out" },
+        runtime: { status: "disconnected" },
+        busy: "none",
+        issue: null,
+        pendingRevocation: false,
+        webView: null,
+      },
+      writable: true,
+      configurable: true,
+    });
+    document.body.prepend(siblingShell);
+
+    // 1. Fresh guest session: zero prefilled personal data
+    const firstRender = render(<App />);
+    await vi.waitFor(() => {
+      expect(nimiPeriSync.getSnapshot().connected).toBe(false);
+    });
+    expect(await storage.getUnsafe.cycles()).toBeNull();
+    firstRender.unmount();
+
+    // 2. Guest logs synthetic sample cycle -> persists across guest reopen
+    await storage.set.cycles([syntheticGuestCycle]);
+    const guestReopen = render(<App />);
+    await vi.waitFor(async () => {
+      expect(await storage.getUnsafe.cycles()).toEqual([syntheticGuestCycle]);
+    });
+
+    // 3. Connect Account A with private Nimi PC backup -> ZERO auto-upload
+    const remoteDocsA = new Map<string, unknown>([
+      [
+        PERI_BACKUP_JSON_PATH,
+        {
+          format: "peri.nimi-backup/v1",
+          schemaVersion: 1,
+          revision: 4,
+          updatedAt: "2026-05-20T09:00:00.000Z",
+          clientId: "account-a-pc",
+          summary: { cycleCount: 1, maxNumberOfDisplayedCycles: 6 },
+          data: {
+            cycles: [privateAccountACycle],
+            maxNumberOfDisplayedCycles: 6,
+            theme: "basic",
+            language: "en",
+          },
+        } satisfies PeriBackupPayload,
+      ],
+    ]);
+    const writeJsonSpyA = vi.fn(async (p: string, val: unknown) => {
+      remoteDocsA.set(p, structuredClone(val));
+    });
+    const scopeA = {
+      viewKey: "connection-a-1",
+      signal: new AbortController().signal,
+      client: {
+        storage: {
+          readJson: vi.fn(async (p: string) => {
+            if (!remoteDocsA.has(p)) {
+              throw Object.assign(new Error("not-found"), {
+                code: "not-found",
+              });
+            }
+            return { value: remoteDocsA.get(p) };
+          }),
+          writeJson: writeJsonSpyA,
+          assets: { read: vi.fn(), write: vi.fn() },
+        },
+      },
+    } as unknown as NimiAppScope;
+
+    Object.defineProperty(siblingShell, "scope", {
+      value: scopeA,
+      writable: true,
+      configurable: true,
+    });
+    Object.defineProperty(siblingShell, "snapshot", {
+      value: {
+        identity: {
+          status: "signed-in",
+          user: { displayName: "Alice", accountId: "user-A" },
+          viewKey: "identity-a",
+          signal: new AbortController().signal,
+        },
+        runtime: { status: "connected", scope: scopeA },
+        busy: "none",
+        issue: null,
+        pendingRevocation: false,
+        webView: { viewKey: "web-A-1", scope: scopeA },
+      },
+      writable: true,
+      configurable: true,
+    });
+
+    act(() => {
+      siblingShell.dispatchEvent(
+        new CustomEvent("nimi:scope-change", {
+          detail: {
+            scope: scopeA,
+            viewKey: "web-A-1",
+            retained: false,
+            reason: "connected",
+          },
+        }),
+      );
+    });
+
+    expect(writeJsonSpyA).not.toHaveBeenCalled();
+    expect(nimiPeriSync.getActiveAccountKey()).toBe("account:user-A");
+
+    // 4. Account A explicitly restores private records from Nimi PC -> isolated from Guest storage!
+    setRequireRuntimeOverride(
+      vi.fn().mockResolvedValue({ ok: true, scope: scopeA }),
+    );
+    await act(async () => {
+      expect(await nimiPeriSync.restoreFromNimiPc()).toBe("restored");
+    });
+
+    expect(await storage.account.getCycles("account:user-A")).toEqual([
+      privateAccountACycle,
+    ]);
+    // Guest storage MUST NOT contain Account A's private record!
+    expect(await storage.getUnsafe.cycles()).toEqual([syntheticGuestCycle]);
+
+    // 5. Explicit sign-out immediately clears Account A's personal record from UI & localStorage
+    await act(async () => {
+      siblingShell.dispatchEvent(
+        new CustomEvent("nimi:scope-change", {
+          detail: {
+            scope: null,
+            viewKey: null,
+            retained: false,
+            reason: "signed-out",
+          },
+        }),
+      );
+    });
+
+    await vi.waitFor(async () => {
+      expect(await storage.account.getCycles("account:user-A")).toBeNull();
+    });
+    expect(nimiPeriSync.getActiveAccountKey()).toBeNull();
+    expect(await storage.getUnsafe.cycles()).toEqual([syntheticGuestCycle]);
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const k = window.localStorage.key(i)!;
+      expect(k).not.toContain(ACCOUNT_CYCLES_KEY_PREFIX);
+      expect(window.localStorage.getItem(k) ?? "").not.toContain("2026-05-19");
+    }
+
+    // 6. Reconnect Account A, restore private record, then switch directly to Account B
+    act(() => {
+      siblingShell.dispatchEvent(
+        new CustomEvent("nimi:scope-change", {
+          detail: {
+            scope: scopeA,
+            viewKey: "web-A-1",
+            retained: false,
+            reason: "connected",
+          },
+        }),
+      );
+    });
+    await act(async () => {
+      expect(await nimiPeriSync.restoreFromNimiPc()).toBe("restored");
+    });
+
+    const scopeB = {
+      viewKey: "connection-b-1",
+      signal: new AbortController().signal,
+      client: {
+        storage: {
+          readJson: vi
+            .fn()
+            .mockRejectedValue(
+              Object.assign(new Error("not-found"), { code: "not-found" }),
+            ),
+          writeJson: vi.fn(),
+          assets: { read: vi.fn(), write: vi.fn() },
+        },
+      },
+    } as unknown as NimiAppScope;
+    Object.defineProperty(siblingShell, "scope", {
+      value: scopeB,
+      writable: true,
+      configurable: true,
+    });
+    Object.defineProperty(siblingShell, "snapshot", {
+      value: {
+        identity: {
+          status: "signed-in",
+          user: { displayName: "Bea", accountId: "user-B" },
+          viewKey: "identity-b",
+          signal: new AbortController().signal,
+        },
+        runtime: { status: "connected", scope: scopeB },
+        busy: "none",
+        issue: null,
+        pendingRevocation: false,
+        webView: { viewKey: "web-B-1", scope: scopeB },
+      },
+      writable: true,
+      configurable: true,
+    });
+
+    await act(async () => {
+      siblingShell.dispatchEvent(
+        new CustomEvent("nimi:scope-change", {
+          detail: {
+            scope: scopeB,
+            viewKey: "web-B-1",
+            retained: false,
+            reason: "connected",
+          },
+        }),
+      );
+    });
+
+    await vi.waitFor(async () => {
+      expect(await storage.account.getCycles("account:user-A")).toBeNull();
+    });
+    expect(nimiPeriSync.getActiveAccountKey()).toBe("account:user-B");
+    expect(nimiPeriSync.getSnapshot().lastConfirmedAt).toBeNull();
+    expect(nimiPeriSync.getSnapshot().remoteSummary).toBeNull();
+    // Verify Account B backing up does NOT capture Account A's private record!
+    setRequireRuntimeOverride(
+      vi.fn().mockResolvedValue({ ok: true, scope: scopeB }),
+    );
+    await act(async () => {
+      expect(await nimiPeriSync.backupToNimiPc()).toBe("backed-up");
+    });
+    expect(nimiPeriSync.getSnapshot().remoteSummary?.cycleCount).toBe(0);
+
+    guestReopen.unmount();
+  });
+
+  it("never leaks personal records into guest view across pendingRevocation/revocation reasonCode or manual-disconnect followed by nimi:state-change-only signed-out", async () => {
+    window.localStorage.clear();
+    const guestSyntheticCycle: Cycle = {
+      cycleLength: 28,
+      periodLength: 5,
+      startDate: "2026-01-12T00:00:00.000Z",
+    };
+    const secretPersonalCycle: Cycle = {
+      cycleLength: 33,
+      periodLength: 7,
+      startDate: "2026-06-21T00:00:00.000Z",
+    };
+    await storage.set.cycles([guestSyntheticCycle]);
+
+    const remoteDocs = new Map<string, unknown>([
+      [
+        PERI_BACKUP_JSON_PATH,
+        {
+          format: "peri.nimi-backup/v1",
+          schemaVersion: 1,
+          revision: 2,
+          updatedAt: "2026-06-22T08:00:00.000Z",
+          clientId: "private-pc",
+          summary: { cycleCount: 1, maxNumberOfDisplayedCycles: 6 },
+          data: {
+            cycles: [secretPersonalCycle],
+            maxNumberOfDisplayedCycles: 6,
+            theme: "basic",
+            language: "en",
+          },
+        } satisfies PeriBackupPayload,
+      ],
+    ]);
+    const scope = {
+      viewKey: "connection-1",
+      signal: new AbortController().signal,
+      client: {
+        storage: {
+          readJson: vi.fn(async (p: string) => ({ value: remoteDocs.get(p) })),
+          writeJson: vi.fn(),
+          assets: { read: vi.fn(), write: vi.fn() },
+        },
+      },
+    } as unknown as NimiAppScope;
+
+    const siblingShell = document.createElement(
+      "nimi-shell",
+    ) as NimiShellElement;
+    Object.defineProperty(siblingShell, "scope", {
+      value: scope,
+      writable: true,
+      configurable: true,
+    });
+    Object.defineProperty(siblingShell, "snapshot", {
+      value: {
+        identity: {
+          status: "signed-in",
+          user: { displayName: "Clara", accountId: "user-C" },
+          viewKey: "identity-1",
+          signal: new AbortController().signal,
+        },
+        runtime: { status: "connected", scope },
+        busy: "none",
+        issue: null,
+        pendingRevocation: false,
+        webView: { viewKey: "web-1-1", scope },
+      },
+      writable: true,
+      configurable: true,
+    });
+    document.body.prepend(siblingShell);
+
+    setRequireRuntimeOverride(vi.fn().mockResolvedValue({ ok: true, scope }));
+
+    const rendered = render(<App />);
+    await vi.waitFor(() => {
+      expect(nimiPeriSync.getActiveAccountKey()).toBe("account:user-C");
+    });
+
+    await act(async () => {
+      expect(await nimiPeriSync.restoreFromNimiPc()).toBe("restored");
+    });
+    expect(await storage.account.getCycles("account:user-C")).toEqual([
+      secretPersonalCycle,
+    ]);
+
+    // Revocation via nimi:state-change (pendingRevocation: true + RUNTIME_CLIENT_SOURCE_PAUSED)
+    await act(async () => {
+      siblingShell.dispatchEvent(
+        new CustomEvent("nimi:state-change", {
+          detail: {
+            snapshot: {
+              identity: { status: "signed-out" },
+              runtime: { status: "disconnected" },
+              busy: "none",
+              issue: {
+                area: "runtime",
+                message: "Paused",
+                reasonCode: "RUNTIME_CLIENT_SOURCE_PAUSED",
+              },
+              pendingRevocation: true,
+              webView: null,
+            },
+          },
+        }),
+      );
+    });
+
+    await vi.waitFor(async () => {
+      expect(await storage.account.getCycles("account:user-C")).toBeNull();
+    });
+    expect(nimiPeriSync.getSnapshot().revoked).toBe(true);
+    expect(nimiPeriSync.getActiveAccountKey()).toBeNull();
+    expect(await storage.getUnsafe.cycles()).toEqual([guestSyntheticCycle]);
+
+    // Subsequent nimi:state-change-only explicit signed-out clears revocation latch & keeps guest untouched
+    await act(async () => {
+      siblingShell.dispatchEvent(
+        new CustomEvent("nimi:state-change", {
+          detail: {
+            snapshot: {
+              identity: { status: "signed-out" },
+              runtime: { status: "disconnected", reason: "signed-out" },
+              busy: "none",
+              issue: null,
+              pendingRevocation: false,
+              webView: null,
+            },
+          },
+        }),
+      );
+    });
+
+    expect(nimiPeriSync.getSnapshot().revoked).toBe(false);
+    expect(nimiPeriSync.getSnapshot().accountLabel).toBeNull();
+    expect(await storage.getUnsafe.cycles()).toEqual([guestSyntheticCycle]);
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const key = window.localStorage.key(i)!;
+      expect(key).not.toContain(ACCOUNT_CYCLES_KEY_PREFIX);
+      expect(window.localStorage.getItem(key) ?? "").not.toContain("2026-06-21");
+    }
+
+    rendered.unmount();
   });
 });

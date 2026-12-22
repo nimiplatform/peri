@@ -2,6 +2,7 @@
 .vscode/
 android/
 dist/
+dist-web/
 coverage/
 demonstration/
 info/
