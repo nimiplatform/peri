@@ -8,10 +8,10 @@ carriers:
 locales:
   en:
     display_name: Peri
-    summary: Privacy-first local menstrual cycle tracker with phase insights, multi-language calendar, on-device Nimi AI wellness reflections, and Nimi PC private health backup.
+    summary: Mark period days on a calendar and review the length of each entry. Keep guest records in this browser and export a copy when you choose.
   zh:
     display_name: Peri 经期记录
-    summary: 隐私优先的本地经期与周期追踪应用，支持多语言日历预测、仅限本机的 Nimi AI 私密健康洞察与就医提问准备，以及 Nimi PC 私密备份。
+    summary: 在日历上标记经期，回看每次记录持续了几天。访客记录保存在当前浏览器中，可以自行导出副本。
 surface_tone: auto
 access_mode: guest-preview
 public_slug: peri
@@ -55,6 +55,71 @@ metadata:
   icon: assets/icon.png
   homepage_url: https://github.com/nimiplatform/peri
   support_url: https://github.com/nimiplatform/peri/issues
+  storefront:
+    schema_version: 2
+    default_locale: en
+    primary_genre: lifestyle
+    tag_ids:
+      - local-first
+      - self-reflection
+    brand:
+      accent_color: "#5841B5"
+      surface_tone: light
+    locales:
+      en:
+        tagline: A calendar for your period history.
+        highlights:
+          - id: details
+            title: Review the entry
+            description: Check the start date and duration together. With one entry you can see period length before a cycle average is available.
+            showcase_id: details
+      zh:
+        tagline: 用一页日历记下每次经期。
+        highlights:
+          - id: details
+            title: 回看经期长度
+            description: 对照开始日期和持续天数。即使只有一条记录，还无法计算平均周期，也能查看本次经期长度。
+            showcase_id: details
+    media:
+      capsule_wide:
+        default: storefront/capsule.png
+        alt:
+          en: Peri beside a crescent moon, stars and a lavender ring of dots.
+          zh: Peri 字标旁的弯月、星星和一圈浅紫色圆点。
+      hero_banner:
+        default: storefront/capsule.png
+        alt:
+          en: Peri beside a crescent moon, stars and a lavender ring of dots.
+          zh: Peri 字标旁的弯月、星星和一圈浅紫色圆点。
+      showcase:
+        - id: dates
+          kind: poster
+          target_carrier: hosted-web
+          is_fictional_sample: true
+          default: storefront/dates.png
+          title:
+            en: Mark the days
+            zh: 标记日期
+          caption:
+            en: This fictional example selects December 5 through 7 on the welcome calendar.
+            zh: 虚构示例在初始日历上选中了 12 月 5 日至 7 日。
+          alt:
+            en: Three dates are circled on the December calendar above Continue.
+            zh: 12 月日历中连续三天被圈选，下方有继续按钮。
+        - id: details
+          kind: poster
+          target_carrier: hosted-web
+          is_fictional_sample: true
+          default: storefront/details.png
+          title:
+            en: Review the entry
+            zh: 回看经期长度
+          caption:
+            en: Details shows a three-day period for the fictional entry starting December 5.
+            zh: 详情页显示这条虚构记录从 12 月 5 日开始，经期持续 3 天。
+          alt:
+            en: The Details tab shows a period length of 3 days and a December 5 start date.
+            zh: 详情页显示经期长度为 3 天，开始日期为 12 月 5 日。
 safety_profile:
   intended_audience: general
   content_descriptors: []
