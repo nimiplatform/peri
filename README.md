@@ -1,3 +1,9 @@
+> **Independent Nimi adaptation** of [IraSoro/peri](https://github.com/IraSoro/peri)
+>
+> Nimi maintains this unofficial fork. No upstream endorsement is implied. [Report issues with this version to Nimi](https://github.com/nimiplatform/peri/issues).
+>
+> Upstream maintainers are welcome to take over the integration. We honor requests to remove it even when the license allows continued use. [Adaptation policy](https://github.com/nimiplatform/nimi/blob/main/OPEN_SOURCE_ADAPTATIONS.md) · [ecosystem@nimi.ai](mailto:ecosystem@nimi.ai)
+
 <p align="center">
     <img src="./public/assets/icon/favicon.ico" alt="Logo" width="80" height="80">
   <h3 align="center">Peri</h3>
