@@ -1,3 +1,7 @@
+Nimi edition
+
+The policy below describes the upstream app. In this Nimi edition, cycle records are stored locally. You can explicitly back up signed-in records to your Nimi PC. Wellness uses the model selected in Nimi Center. For a cloud model, each request asks for confirmation before sending the previewed cycle metrics and any note to the displayed provider. The metrics omit exact dates. A local model never switches to the cloud automatically.
+
 Privacy Policy for Peri
 Last updated: 2025-04-02
 

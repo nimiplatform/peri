@@ -12,7 +12,9 @@ Mark period days on a calendar and review the length of each entry. Keep guest r
 
 Guest records stay in this browser and are separate from signed-in records. Clearing site data can remove them. A PC backup requires you to sign in, connect your Nimi PC and choose to back up. If Peri cannot identify the account, signed-in edits last only for that session.
 
-Optional Wellness requests require a local model on your Nimi PC. Review the preview and any note before submitting. The default summary omits exact dates. Peri provides personal records and estimates only. Do not use them for diagnosis, treatment, contraception or fertility decisions.
+For optional **Wellness** reflections, connect your Nimi PC and choose a local or cloud model in Nimi Center. Preview the selected cycle statistics and optional durations. The statistics omit exact dates. Anything you type in the note is included. For a cloud model, including an account default, Peri shows the provider and model and asks before each send. Cancel to keep the request unsent. A local model never switches to the cloud automatically.
+
+Peri provides personal records and estimates only. Do not use them for diagnosis, treatment, contraception or fertility decisions.
 
 ## Help
 

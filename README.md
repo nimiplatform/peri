@@ -125,7 +125,7 @@ This fork adapts **Peri** for the Nimi App Ecosystem (`managed-web` Desktop and 
 - **Upstream project:** [IraSoro/peri](https://github.com/IraSoro/peri) (MIT License; original logo files under `LOGO_LICENSE.txt` remain subject to upstream copyright; an original geometric icon is provided at `assets/icon.png` for Nimi storefront presentation)
 - **Upstream baseline commit:** `6e2bde5a730bbba89b8f45cd681fccd47cd12e6e`
 - **Nimi capabilities:**
-  - **Private Wellness Reflection (`wellness`, `local_only: true`):** On-device-only Cycle Trend Summary, Phase Self-Care Reflection, and Doctor Visit Prep powered by `scope.client.ai.text.streamTurn` with anonymized date-free defaults and explicit non-medical-advice notices.
+  - **Wellness Reflection** uses the `wellness` slot in Nimi Center for trend summaries, self-care reflections and doctor visit preparation. A local selection stays local. Each cloud request needs confirmation before sending the previewed metrics and any note.
   - **Nimi PC Private Health Backup & Restore (`peri/v1/cycles.json`):** Explicit backup/restore through `scope.client.storage` with strict guest isolation and immediate purge of authenticated cycle history and reflections on sign-out or revocation.
 - See `NIMI_APP.md` / `NIMI_APP.zh.md` for user-facing product guidance.
 

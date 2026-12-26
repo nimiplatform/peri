@@ -233,7 +233,7 @@ export function buildAnonymizedCycleSummary(
 }
 
 /**
- * Formats the exact anonymized context text passed to the local model
+ * Formats the exact anonymized context text passed to the selected model
  * (and shown verbatim in the UI privacy preview).
  */
 export function formatAnonymizedWellnessInput(
@@ -328,7 +328,7 @@ export function formatAnonymizedWellnessInput(
 function buildSystemPrompt(mode: WellnessReflectionMode, zh: boolean): string {
   const safetyGuard = zh
     ? [
-        "你是 Peri 的私密健康反思助手，运行于用户本机模型（local_only）。",
+        "你是 Peri 的健康反思助手。",
         "严格安全边界：",
         "- 你不是医生，绝对不能提供医疗诊断、疾病判断、处方用药建议或临床避孕/备孕指导。",
         "- 语气保持温和、清晰、尊重隐私、不过度焦虑。",
@@ -336,7 +336,7 @@ function buildSystemPrompt(mode: WellnessReflectionMode, zh: boolean): string {
         "- 仅依据提供的匿名周期指标回答，不要臆造未提供的症状或日期。",
       ]
     : [
-        "You are Peri's Private Wellness Companion running on an on-device local model (local_only).",
+        "You are Peri's Wellness Companion.",
         "Strict safety boundaries:",
         "- You are NOT a doctor. Never diagnose conditions, prescribe medications, or give clinical contraception or fertility guarantees.",
         "- Keep tone calm, supportive, clear, and non-alarmist.",
@@ -471,18 +471,49 @@ export async function streamWellnessReflection(
     { role: "system", text: buildSystemPrompt(options.mode, zh) },
     {
       role: "user",
-      text: `${zh ? "匿名本地周期信息：" : "Anonymized local cycle context:"}\n${anonymizedInput}`,
+      text: `${zh ? "所选周期信息：" : "Selected cycle context:"}\n${anonymizedInput}`,
     },
   ];
 
-  const turnInput: NimiLocalAppTextTurnInput = {
-    selection: { slotId: WELLNESS_SLOT_ID },
-    messages,
-    temperature: 0.35,
-    maxTokens: 900,
-  };
-
   try {
+    const { revision, effectiveSelections } = await scope.client.aiConfig.get({
+      slotId: WELLNESS_SLOT_ID,
+    });
+    if (cancelled) return { status: "cancelled", partialText: "" };
+
+    const selection = effectiveSelections.find(
+      (item) => item.capabilityContract === "text.generate",
+    );
+    const resource = selection?.resource;
+    const unavailable = zh
+      ? "请在 Nimi Center 选择可用的文本模型。"
+      : "Choose a ready text model in Nimi Center.";
+    if (
+      !revision ||
+      selection?.state !== "ready" ||
+      (resource?.oneofKind !== "local" && resource?.oneofKind !== "cloud")
+    ) {
+      return { status: "error", message: unavailable, partialText: "" };
+    }
+    if (resource.oneofKind === "cloud") {
+      const { provider, label } = resource.cloud.connector;
+      const { modelId } = resource.cloud.target.target;
+      const destination = `${provider} (${label}) · ${modelId}`;
+      const question = zh
+        ? `是否将预览中的周期统计、所选时长及你填写的备注发送给云端模型？\n${destination}`
+        : `Send the previewed cycle metrics, selected durations and any personal note to this cloud model?\n${destination}`;
+      if (!window.confirm(question) || cancelled) {
+        return { status: "cancelled", partialText: "" };
+      }
+    }
+
+    const turnInput: NimiLocalAppTextTurnInput = {
+      selection: { slotId: WELLNESS_SLOT_ID, expectedRevision: revision },
+      ...(resource.oneofKind === "local" && { routePolicy: "local-only" }),
+      messages,
+      temperature: 0.35,
+      maxTokens: 900,
+    };
     const stream = await scope.client.ai.text.streamTurn(turnInput);
     cancelUnderlying = () => stream.cancel();
 

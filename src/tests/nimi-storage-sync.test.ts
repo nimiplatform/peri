@@ -94,6 +94,14 @@ function createMockScope(
     signal: abortController.signal,
     client: {
       storage: storageApi,
+      aiConfig: {
+        get: vi.fn().mockResolvedValue({
+          revision: "1",
+          effectiveSelections: [
+            { capabilityContract: "text.generate", state: "ready", resource: { oneofKind: "local" } },
+          ],
+        }),
+      },
       ...(aiStreamTurn ? { ai: { text: { streamTurn: aiStreamTurn } } } : {}),
     },
   } as unknown as NimiAppScope;

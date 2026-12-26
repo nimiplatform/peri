@@ -101,7 +101,7 @@ const TabWellness = () => {
     }
     setStreaming(false);
     if (result.status === "connection-required") {
-      // Nimi Center handles connection / local_only slot guidance contextually — stay silent.
+      // Nimi Center handles connection / slot guidance contextually — stay silent.
       return;
     }
     if (result.status === "cancelled") {
@@ -155,10 +155,10 @@ const TabWellness = () => {
                 <div className="wellness-pill-wrap">
                   <span
                     className="wellness-local-badge"
-                    data-testid="wellness-local-only-badge"
+                    data-testid="wellness-model-badge"
                   >
                     <IonIcon icon={shieldCheckmarkOutline} />
-                    {zh ? "仅限本机模型" : "On-device only"}
+                    {zh ? "可选本地或云端" : "Local or cloud"}
                   </span>
                   <nimi-model-pill slot-id={WELLNESS_SLOT_ID} />
                 </div>
@@ -171,13 +171,13 @@ const TabWellness = () => {
               >
                 <p className="wellness-disclaimer-title">
                   {zh
-                    ? "非医疗诊断声明 · 本地隐私边界"
-                    : "Not medical advice · On-device privacy"}
+                    ? "个人健康记录与隐私"
+                    : "Personal wellness and privacy"}
                 </p>
                 <p>
                   {zh
-                    ? "本功能仅用于个人周期趋势反思、日常自我关怀与就医提问准备，不构成医疗诊断、治疗或避孕指导；如遇严重疼痛、异常出血或健康疑虑，请及时就医。wellness 槽位强制仅限本机模型（local_only），默认不发送任何具体日历日期。"
-                    : "For personal wellness reflection and doctor visit preparation only—never medical diagnosis, treatment, or clinical contraception advice. Consult a qualified clinician for medical concerns. The wellness slot enforces on-device local models only (local_only) and omits exact calendar dates by default."}
+                    ? "本功能仅用于个人周期趋势反思、日常自我关怀与就医提问准备，不构成医疗诊断、治疗或避孕指导；如遇严重疼痛、异常出血或健康疑虑，请及时就医。在 Nimi Center 选择模型。周期统计不含具体日期，备注会原样发送。每次使用云端模型都需要先确认，应用不会自动切换到云端。"
+                    : "For personal wellness reflection and doctor visit preparation only—never medical diagnosis, treatment, or clinical contraception advice. Consult a qualified clinician for medical concerns. Choose your model in Nimi Center. Cycle metrics omit exact dates. Your note is included as written. Cloud requests always need your confirmation. Peri never switches to the cloud automatically."}
                 </p>
               </div>
             </div>
@@ -196,6 +196,7 @@ const TabWellness = () => {
                   role="tab"
                   aria-selected={mode === "trend-summary"}
                   className={`wellness-mode-btn ${mode === "trend-summary" ? "wellness-mode-btn--active" : ""}`}
+                  disabled={streaming}
                   onClick={() => setMode("trend-summary")}
                   data-testid="wellness-mode-trend"
                 >
@@ -206,6 +207,7 @@ const TabWellness = () => {
                   role="tab"
                   aria-selected={mode === "phase-self-care"}
                   className={`wellness-mode-btn ${mode === "phase-self-care" ? "wellness-mode-btn--active" : ""}`}
+                  disabled={streaming}
                   onClick={() => setMode("phase-self-care")}
                   data-testid="wellness-mode-self-care"
                 >
@@ -216,6 +218,7 @@ const TabWellness = () => {
                   role="tab"
                   aria-selected={mode === "doctor-visit-prep"}
                   className={`wellness-mode-btn ${mode === "doctor-visit-prep" ? "wellness-mode-btn--active" : ""}`}
+                  disabled={streaming}
                   onClick={() => setMode("doctor-visit-prep")}
                   data-testid="wellness-mode-doctor"
                 >
@@ -225,14 +228,15 @@ const TabWellness = () => {
 
               <p className="wellness-section-label">
                 {zh
-                  ? "选择传递给本机模型的匿名范围"
-                  : "Choose anonymized context for your local model"}
+                  ? "选择发送给模型的周期统计"
+                  : "Choose cycle metrics to share"}
               </p>
               <div className="wellness-scope-list">
                 <label className="wellness-checkbox-row">
                   <input
                     type="checkbox"
                     checked={includeAveragesAndPhase}
+                    disabled={streaming}
                     onChange={(e) =>
                       setIncludeAveragesAndPhase(e.target.checked)
                     }
@@ -249,6 +253,7 @@ const TabWellness = () => {
                   <input
                     type="checkbox"
                     checked={includeRelativeDurations}
+                    disabled={streaming}
                     onChange={(e) =>
                       setIncludeRelativeDurations(e.target.checked)
                     }
@@ -264,8 +269,8 @@ const TabWellness = () => {
 
               <p className="wellness-preview-caption">
                 {zh
-                  ? "本次将仅向本机模型发送以下匿名内容："
-                  : "Exact anonymized preview sent to your local model:"}
+                  ? "预览将发送的内容"
+                  : "Preview what the model will receive"}
               </p>
               <div
                 className="wellness-preview-box"
@@ -280,13 +285,14 @@ const TabWellness = () => {
                 style={{ display: "block" }}
               >
                 {zh
-                  ? "可选：补充个人关注点（仅本次使用，不写入外部服务）"
-                  : "Optional note or question (one-time, stays on-device)"}
+                  ? "补充问题（选填，将一同发送给模型）"
+                  : "Optional note or question (included in your request)"}
               </label>
               <textarea
                 id="wellness-personal-note"
                 className="wellness-textarea"
                 value={personalNote}
+                disabled={streaming}
                 onChange={(e) => setPersonalNote(e.target.value)}
                 placeholder={
                   zh
@@ -308,7 +314,7 @@ const TabWellness = () => {
                 >
                   {streaming
                     ? zh
-                      ? "本机模型思考中…"
+                      ? "正在生成…"
                       : "Streaming reflection…"
                     : mode === "trend-summary"
                       ? zh
@@ -356,7 +362,7 @@ const TabWellness = () => {
                     className="wellness-section-label"
                     style={{ margin: 0 }}
                   >
-                    {zh ? "本机健康反思结果" : "On-Device Wellness Reflection"}
+                    {zh ? "AI 健康反思结果" : "AI Wellness Reflection"}
                   </p>
                   <div className="wellness-output-actions">
                     <button

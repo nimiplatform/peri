@@ -53,6 +53,15 @@ function createSampleCycles(): Cycle[] {
   ];
 }
 
+const localAIConfig = {
+  get: vi.fn().mockResolvedValue({
+    revision: "1",
+    effectiveSelections: [
+      { capabilityContract: "text.generate", state: "ready", resource: { oneofKind: "local" } },
+    ],
+  }),
+};
+
 function createMockScope(
   streamFactory: (
     input: unknown,
@@ -72,6 +81,7 @@ function createMockScope(
     viewKey: "acct-test-1",
     signal: abortController.signal,
     client: {
+      aiConfig: localAIConfig,
       ai: {
         text: {
           streamTurn: streamTurnSpy,
@@ -216,9 +226,9 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
       </CyclesContext.Provider>,
     );
 
-    // Non-medical disclaimer, local_only privacy indicator, local-storage disclosure, and model pill are visible; no Guest Preview banner.
+    // Non-medical disclaimer, model options, local-storage disclosure, and model pill are visible; no Guest Preview banner.
     expect(getByTestId("wellness-non-medical-notice")).toBeTruthy();
-    expect(getByTestId("wellness-local-only-badge")).toBeTruthy();
+    expect(getByTestId("wellness-model-badge")).toBeTruthy();
     expect(getByTestId("nimi-local-storage-disclosure-card")).toBeTruthy();
     expect(
       document.querySelector(`nimi-model-pill[slot-id="${WELLNESS_SLOT_ID}"]`),
@@ -324,7 +334,8 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
 
     expect(streamTurnSpy).toHaveBeenCalledWith(
       expect.objectContaining({
-        selection: { slotId: WELLNESS_SLOT_ID },
+        selection: { slotId: WELLNESS_SLOT_ID, expectedRevision: "1" },
+        routePolicy: "local-only",
       }),
     );
 
@@ -399,6 +410,74 @@ describe("Peri Nimi Private Wellness Reflection & Privacy Boundaries", () => {
     expect(result.status).toBe("cancelled");
     expect(cancelSpy).toHaveBeenCalled();
     expect(getActiveNimiWellnessStreamCount()).toBe(0);
+  });
+
+  it("requires fresh cloud consent and binds each confirmed request to its revision", async () => {
+    const controller = new AbortController();
+    const selection = {
+      state: "ready",
+      capabilityContract: "text.generate",
+      resource: {
+        oneofKind: "cloud",
+        cloud: {
+          connector: { provider: "provider-a", label: "My endpoint" },
+          target: { target: { modelId: "model-a" } },
+        },
+      },
+    };
+    const get = vi.fn().mockResolvedValue({
+      revision: "3",
+      effectiveSelections: [selection],
+    });
+    const streamTurn = vi.fn().mockResolvedValue({
+      cancel: vi.fn(),
+      async *[Symbol.asyncIterator]() { yield { type: "completed" }; },
+    });
+    const runtime = {
+      ok: true,
+      scope: {
+        signal: controller.signal,
+        client: { aiConfig: { get }, ai: { text: { streamTurn } } },
+      },
+    };
+    setRequireRuntimeOverride(vi.fn().mockResolvedValue(runtime));
+    const run = () => streamWellnessReflection({
+      mode: "trend-summary",
+      summary: buildAnonymizedCycleSummary(createSampleCycles(), 6),
+      scope: { includeAveragesAndPhase: true, includeRelativeDurations: false },
+      personalNote: "A private note",
+    });
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValue(true);
+    try {
+      get.mockResolvedValueOnce({
+        revision: "2",
+        effectiveSelections: [{ ...selection, state: "blocked" }],
+      });
+      expect((await run()).status).toBe("error");
+      expect(confirm).not.toHaveBeenCalled();
+      expect((await run()).status).toBe("cancelled");
+      expect(streamTurn).not.toHaveBeenCalled();
+      expect(confirm).toHaveBeenCalledWith(expect.stringContaining("personal note"));
+      expect(confirm).toHaveBeenCalledWith(expect.stringContaining("provider-a (My endpoint) · model-a"));
+      expect((await run()).status).toBe("completed");
+      expect(confirm).toHaveBeenCalledTimes(2);
+      expect(get).toHaveBeenCalledWith({ slotId: "wellness" });
+      expect(streamTurn.mock.calls[0][0].selection).toEqual({
+        slotId: "wellness",
+        expectedRevision: "3",
+      });
+      expect(streamTurn.mock.calls[0][0].routePolicy).toBeUndefined();
+
+      get.mockImplementationOnce(async () => {
+        controller.abort();
+        return { revision: "4", effectiveSelections: [selection] };
+      });
+      expect((await run()).status).toBe("cancelled");
+      expect(confirm).toHaveBeenCalledTimes(2);
+      expect(streamTurn).toHaveBeenCalledTimes(1);
+    } finally {
+      confirm.mockRestore();
+    }
   });
 
   it("surfaces actionable error when AI stream emits failed event", async () => {

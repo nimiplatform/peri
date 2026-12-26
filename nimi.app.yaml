@@ -21,12 +21,10 @@ app_access:
 ai_slots:
   - slot_id: wellness
     capability_contract: text.generate
-    label: Private Wellness Reflection
-    description: On-device cycle regularity summaries, phase-aware self-care reflections, and doctor visit question prep (non-diagnostic).
+    label: Wellness Reflection
+    description: Cycle regularity summaries, phase-aware self-care reflections, and doctor visit question prep (non-diagnostic).
     required: true
-    local_only: true
-    allowed_routes:
-      - local
+    allowed_routes: [local, cloud]
 remote_access:
   mode: direct
 storage_policy:
